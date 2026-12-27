@@ -169,6 +169,24 @@ impl ShadowsocksOutbound {
 }
 
 impl Outbound for ShadowsocksOutbound {
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.node.udp && self.ctx.has_udp_path()
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async move {
+            self.ctx.check_udp(&self.node)?;
+            let remote = TargetAddr::Domain(self.node.server.clone(), self.node.port);
+            let io = self.ctx.udp_path(&remote).await?;
+            Ok(Box::new(datagram::Session::new(
+                io,
+                self.cipher,
+                self.master_key.clone(),
+                target.clone(),
+            )) as Box<dyn crate::udp::UdpSession>)
+        })
+    }
     fn name(&self) -> &str {
         &self.node.name
     }
@@ -458,5 +476,281 @@ impl AsyncWrite for SsAeadStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "udp")]
+mod datagram {
+    use super::*;
+    use crate::udp::{self, invalid, UdpSession};
+    use aes::cipher::{BlockDecrypt, BlockEncrypt};
+    use chacha20poly1305::XChaCha20Poly1305;
+    use std::{
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Mutex,
+        },
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    struct Window {
+        sid: u64,
+        highest: u64,
+        seen: u128,
+        last: Instant,
+    }
+    fn accept(windows: &mut Vec<Window>, sid: u64, id: u64) -> io::Result<()> {
+        if !windows.iter().any(|w| w.sid == sid) {
+            if windows.len() == 2 {
+                windows.sort_by_key(|w| w.last);
+                if windows[0].last.elapsed().as_secs() < 60 {
+                    return Err(invalid());
+                }
+                windows.remove(0);
+            }
+            windows.push(Window {
+                sid,
+                highest: id,
+                seen: 0,
+                last: Instant::now(),
+            });
+        }
+        let w = windows.iter_mut().find(|w| w.sid == sid).unwrap();
+        if id > w.highest {
+            w.seen = w
+                .seen
+                .checked_shl((id - w.highest).min(128) as u32)
+                .unwrap_or(0);
+            w.highest = id;
+        }
+        let delta = w.highest - id;
+        if delta >= 128 || w.seen & (1 << delta) != 0 {
+            return Err(invalid());
+        }
+        w.seen |= 1 << delta;
+        w.last = Instant::now();
+        Ok(())
+    }
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+    fn block(key: &[u8], header: &mut [u8; 16], encrypt: bool) {
+        fn apply<
+            C: BlockEncrypt
+                + BlockDecrypt
+                + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+        >(
+            c: C,
+            b: &mut [u8; 16],
+            enc: bool,
+        ) {
+            if enc {
+                c.encrypt_block(b.into())
+            } else {
+                c.decrypt_block(b.into())
+            }
+        }
+        if key.len() == 16 {
+            apply(aes::Aes128::new_from_slice(key).unwrap(), header, encrypt)
+        } else {
+            apply(aes::Aes256::new_from_slice(key).unwrap(), header, encrypt)
+        }
+    }
+    struct Codec {
+        kind: CipherKind,
+        key: Vec<u8>,
+    }
+    impl Codec {
+        fn seal(
+            &self,
+            sid: u64,
+            id: u64,
+            client: Option<u64>,
+            target: &TargetAddr,
+            data: &[u8],
+        ) -> Vec<u8> {
+            let mut body = Vec::new();
+            if self.kind.is_2022() {
+                body.push(u8::from(client.is_some()));
+                body.extend(now().to_be_bytes());
+                if let Some(c) = client {
+                    body.extend(c.to_be_bytes())
+                }
+                body.extend([0, 0]);
+            }
+            body.extend(target.to_socks5_bytes());
+            body.extend(data);
+            if !self.kind.is_2022() {
+                let mut salt = vec![0; self.kind.salt_len()];
+                rand::thread_rng().fill_bytes(&mut salt);
+                let a = AeadBox::new(self.kind, &derive_subkey(self.kind, &self.key, &salt));
+                salt.extend(a.seal(&[0; 12], &body));
+                return salt;
+            }
+            let mut hdr = [0; 16];
+            hdr[..8].copy_from_slice(&sid.to_be_bytes());
+            hdr[8..].copy_from_slice(&id.to_be_bytes());
+            if matches!(self.kind, CipherKind::Ss2022ChaCha20Poly1305) {
+                let mut nonce = rand::random::<[u8; 24]>().to_vec();
+                let a = XChaCha20Poly1305::new_from_slice(&self.key).unwrap();
+                let packet = a
+                    .encrypt(
+                        nonce.as_slice().into(),
+                        [&hdr[..], &body].concat().as_slice(),
+                    )
+                    .unwrap();
+                nonce.extend(packet);
+                return nonce;
+            }
+            let a = AeadBox::new(self.kind, &derive_subkey(self.kind, &self.key, &hdr[..8]));
+            let encrypted = a.seal(hdr[4..].try_into().unwrap(), &body);
+            block(&self.key, &mut hdr, true);
+            let mut frame = hdr.to_vec();
+            frame.extend(encrypted);
+            frame
+        }
+        fn open(
+            &self,
+            raw: &[u8],
+            client: Option<u64>,
+            windows: &mut Vec<Window>,
+        ) -> io::Result<(TargetAddr, Vec<u8>)> {
+            if !self.kind.is_2022() {
+                let (salt, payload) = raw
+                    .split_at_checked(self.kind.salt_len())
+                    .ok_or_else(invalid)?;
+                let a = AeadBox::new(self.kind, &derive_subkey(self.kind, &self.key, salt));
+                let plain = a.open(&[0; 12], payload)?;
+                let (addr, data) = udp::parse(&plain)?;
+                return Ok((addr, data.to_vec()));
+            }
+            let packet = if matches!(self.kind, CipherKind::Ss2022ChaCha20Poly1305) {
+                let (nonce, body) = raw.split_at_checked(24).ok_or_else(invalid)?;
+                XChaCha20Poly1305::new_from_slice(&self.key)
+                    .unwrap()
+                    .decrypt(nonce.into(), body)
+                    .map_err(|_| invalid())?
+            } else {
+                let (separate, body) = raw.split_at_checked(16).ok_or_else(invalid)?;
+                let mut hdr: [u8; 16] = separate.try_into().unwrap();
+                block(&self.key, &mut hdr, false);
+                let a = AeadBox::new(self.kind, &derive_subkey(self.kind, &self.key, &hdr[..8]));
+                let mut full = hdr.to_vec();
+                full.extend(a.open(hdr[4..].try_into().unwrap(), body)?);
+                full
+            };
+            let mut b = packet.as_slice();
+            if b.len() < 27 + 8 * usize::from(client.is_some()) {
+                return Err(invalid());
+            }
+            let sid = b.get_u64();
+            let id = b.get_u64();
+            if b.get_u8() != u8::from(client.is_some()) || now().abs_diff(b.get_u64()) > 30 {
+                return Err(invalid());
+            }
+            if let Some(c) = client {
+                if sid == c || b.get_u64() != c {
+                    return Err(invalid());
+                }
+            }
+            let pad = b.get_u16() as usize;
+            let (target, data) = udp::parse(b.get(pad..).ok_or_else(invalid)?)?;
+            accept(windows, sid, id)?;
+            Ok((target, data.to_vec()))
+        }
+    }
+    pub(super) struct Session {
+        io: Box<dyn UdpSession>,
+        codec: Codec,
+        target: TargetAddr,
+        sid: u64,
+        seq: AtomicU64,
+        windows: Mutex<Vec<Window>>,
+    }
+    impl Session {
+        pub(super) fn new(
+            io: Box<dyn UdpSession>,
+            kind: CipherKind,
+            key: Vec<u8>,
+            target: TargetAddr,
+        ) -> Self {
+            Self {
+                io,
+                codec: Codec { kind, key },
+                target,
+                sid: rand::random(),
+                seq: AtomicU64::new(0),
+                windows: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl UdpSession for Session {
+        fn send<'a>(&'a self, data: &'a [u8]) -> udp::Io<'a, ()> {
+            Box::pin(async move {
+                let frame = self.codec.seal(
+                    self.sid,
+                    self.seq.fetch_add(1, Ordering::Relaxed),
+                    None,
+                    &self.target,
+                    data,
+                );
+                self.io.send(&frame).await
+            })
+        }
+        fn recv(&self) -> udp::Io<'_, Vec<u8>> {
+            Box::pin(async move {
+                let raw = self.io.recv().await?;
+                let (source, data) =
+                    self.codec
+                        .open(&raw, Some(self.sid), &mut self.windows.lock().unwrap())?;
+                if source.port() != self.target.port() {
+                    return Err(invalid());
+                }
+                Ok(data)
+            })
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[tokio::test]
+        async fn six_ciphers_over_loopback() {
+            for kind in [
+                CipherKind::Aes128Gcm,
+                CipherKind::Aes256Gcm,
+                CipherKind::ChaCha20Poly1305,
+                CipherKind::Ss2022Aes128Gcm,
+                CipherKind::Ss2022Aes256Gcm,
+                CipherKind::Ss2022ChaCha20Poly1305,
+            ] {
+                let endpoint = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let key = vec![8; kind.key_len()];
+                let target = TargetAddr::Domain("udp.example".into(), 53);
+                let client = Session::new(
+                    Box::new(udp::socket(endpoint.local_addr().unwrap()).await.unwrap()),
+                    kind,
+                    key.clone(),
+                    target.clone(),
+                );
+                let server = Codec { kind, key };
+                client.send(b"request").await.unwrap();
+                let (frame, peer) = udp::receive(&endpoint).await.unwrap();
+                let mut windows = vec![];
+                let (addr, data) = server.open(&frame, None, &mut windows).unwrap();
+                assert_eq!(addr, target);
+                assert_eq!(data, b"request");
+                let reply = server.seal(42, 1, Some(client.sid), &addr, b"answer");
+                endpoint.send_to(&reply, peer).await.unwrap();
+                assert_eq!(client.recv().await.unwrap(), b"answer");
+                if kind.is_2022() {
+                    assert!(server.open(&frame, None, &mut windows).is_err());
+                }
+                let mut bad = reply;
+                *bad.last_mut().unwrap() ^= 1;
+                assert!(server.open(&bad, Some(client.sid), &mut vec![]).is_err());
+            }
+        }
     }
 }
