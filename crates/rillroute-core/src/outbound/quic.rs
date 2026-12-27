@@ -120,7 +120,10 @@ pub fn pick_hop_port(ports_spec: Option<&str>, default_port: u16) -> u16 {
     if ranges.is_empty() {
         return default_port;
     }
-    let total: u32 = ranges.iter().map(|(s, e)| (*e as u32 - *s as u32) + 1).sum();
+    let total: u32 = ranges
+        .iter()
+        .map(|(s, e)| (*e as u32 - *s as u32) + 1)
+        .sum();
     let mut idx = rand::thread_rng().next_u32() % total;
     for (s, e) in ranges {
         let span = (e as u32 - s as u32) + 1;
@@ -166,12 +169,9 @@ async fn connect_quic_endpoint(
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let tls_cfg = crate::tls::build_quic_tls_config(
-        alpn,
-        ctx.pinned_sha256.as_deref(),
-        ctx.skip_verify,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let tls_cfg =
+        crate::tls::build_quic_tls_config(alpn, ctx.pinned_sha256.as_deref(), ctx.skip_verify)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let quic_crypto = PureQuicClientConfig::new(tls_cfg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
@@ -191,7 +191,7 @@ async fn connect_quic_endpoint(
     endpoint.set_default_client_config(client_cfg);
     let connecting = endpoint
         .connect(remote, node.sni_or_server())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("QUIC connect: {e}")))?;
+        .map_err(|e| io::Error::other(format!("QUIC connect: {e}")))?;
     let conn = tokio::time::timeout(Duration::from_secs(8), connecting)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "QUIC handshake timeout"))?
@@ -202,9 +202,9 @@ async fn connect_quic_endpoint(
 /// Minimal HTTP/3 QPACK literal header encoder for Hysteria2 `POST https://hysteria/auth`.
 fn build_hy2_h3_auth_frame(password: &str, rx_bps: u64) -> Vec<u8> {
     let mut qpack = vec![0x00, 0x00]; // Required Insert Count = 0, Delta Base = 0
-    // Static table hits:
-    // :method = POST -> 0xd1 (index 20)
-    // :scheme = https -> 0xd7 (index 23)
+                                      // Static table hits:
+                                      // :method = POST -> 0xd1 (index 20)
+                                      // :scheme = https -> 0xd7 (index 23)
     qpack.push(0xd1);
     qpack.push(0xd7);
     let push_lit = |buf: &mut Vec<u8>, name: &str, val: &str| {
@@ -272,7 +272,12 @@ impl Hysteria2Outbound {
 
     async fn get_conn(&self) -> io::Result<Connection> {
         let hop_secs = self.node.hop_interval.unwrap_or(30).max(10) as u64;
-        let has_hopping = self.node.ports.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        let has_hopping = self
+            .node
+            .ports
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
         let mut guard = self.state.lock().await;
         if let Some(ref st) = *guard {
             let expired = has_hopping && st.created.elapsed() > Duration::from_secs(hop_secs);
@@ -287,22 +292,22 @@ impl Hysteria2Outbound {
         let mut ctrl = conn
             .open_uni()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hy2 ctrl: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hy2 ctrl: {e}")))?;
         ctrl.write_all(&[0x00, 0x04, 0x00])
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hy2 settings: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hy2 settings: {e}")))?;
 
         // Send HTTP/3 POST /auth on request stream
         let (mut s, mut r) = conn
             .open_bi()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hy2 auth bi: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hy2 auth bi: {e}")))?;
         let rx_bps = (self.node.down_mbps.unwrap_or(100) as u64) * 125_000;
         let auth_frame =
             build_hy2_h3_auth_frame(self.node.password.as_deref().unwrap_or(""), rx_bps);
         s.write_all(&auth_frame)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hy2 auth send: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hy2 auth send: {e}")))?;
         let _ = s.finish();
 
         // Verify HTTP/3 HEADERS response contains status 233
@@ -429,7 +434,7 @@ impl TuicOutbound {
         let mut token = [0u8; 32];
         let pass = self.node.password.as_deref().unwrap_or("").as_bytes();
         conn.export_keying_material(&mut token, &self.uuid_bytes, pass)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "TUIC exporter failed"))?;
+            .map_err(|_| io::Error::other("TUIC exporter failed"))?;
         let mut auth = Vec::with_capacity(50);
         auth.push(0x05);
         auth.push(0x00);
@@ -438,10 +443,8 @@ impl TuicOutbound {
         let mut uni = conn
             .open_uni()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("tuic auth uni: {e}")))?;
-        uni.write_all(&auth)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(|e| io::Error::other(format!("tuic auth uni: {e}")))?;
+        uni.write_all(&auth).await.map_err(io::Error::other)?;
         let _ = uni.finish();
 
         *guard = Some((endpoint, conn.clone()));

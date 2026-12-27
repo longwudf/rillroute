@@ -56,7 +56,7 @@ pub struct GroupRuntime {
 }
 
 impl ProxyManager {
-    pub fn build(cfg: &AppConfig, upstream_dns: SocketAddr) -> Result<Self,String> {
+    pub fn build(cfg: &AppConfig, upstream_dns: SocketAddr) -> Result<Self, String> {
         let mut outbounds: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
 
         // Built-in virtual outbounds
@@ -161,34 +161,51 @@ impl ProxyManager {
                 };
                 let mut named = node.clone();
                 named.name = key.clone();
-                outbounds.insert(key,build_outbound(named,ctx)?);
+                outbounds.insert(key, build_outbound(named, ctx)?);
             }
         }
 
         // Pass 2: build dialer-proxy chained nodes (Clash relay support!)
-        for (src, node, key) in chained {
-            let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
-            let relay_key = aliases
-                .get(&src.id)
-                .and_then(|names| names.get(relay_name))
-                .map(String::as_str)
-                .unwrap_or(relay_name);
-            let relay = Some(outbounds.get(relay_key).cloned().ok_or_else(||format!("无效的 dialer-proxy: {relay_name}"))?);
-            let ctx = DialContext {
-                upstream_dns,
-                family: node
-                    .family
-                    .clone()
-                    .unwrap_or_else(|| src.options.family.clone()),
-                pinned_sha256: cfg.effective_pin(src, node),
-                skip_verify: cfg.skip_verify_active(src, node),
-                relay,
-            };
-            let mut named = node.clone();
-            named.name = key.clone();
-            outbounds.insert(key,build_outbound(named,ctx)?);
-        }
+        // Resolve dependencies before dependants, independent of YAML order.
+        while !chained.is_empty() {
+            let last = chained.len();
+            let pending = std::mem::take(&mut chained);
+            for (src, node, key) in pending {
+                let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
+                let relay_key = aliases
+                    .get(&src.id)
+                    .and_then(|names| names.get(relay_name))
+                    .map(String::as_str)
+                    .unwrap_or(relay_name);
+                if !outbounds.contains_key(relay_key) {
+                    chained.push((src, node, key));
+                    continue;
+                }
+                let relay = Some(
+                    outbounds
+                        .get(relay_key)
+                        .cloned()
+                        .ok_or_else(|| format!("无效的 dialer-proxy: {relay_name}"))?,
+                );
+                let ctx = DialContext {
+                    upstream_dns,
+                    family: node
+                        .family
+                        .clone()
+                        .unwrap_or_else(|| src.options.family.clone()),
+                    pinned_sha256: cfg.effective_pin(src, node),
+                    skip_verify: cfg.skip_verify_active(src, node),
+                    relay,
+                };
+                let mut named = node.clone();
+                named.name = key.clone();
+                outbounds.insert(key, build_outbound(named, ctx)?);
+            }
 
+            if last == chained.len() {
+                return Err("dialer-proxy 节点缺失或循环引用".into());
+            }
+        }
         // Build Proxy Groups with dynamic include-all + filter + exclude-filter
         let group_names: HashSet<String> = cfg.groups.iter().map(|g| g.name.clone()).collect();
         let mut groups = HashMap::new();
@@ -228,7 +245,9 @@ impl ProxyManager {
                     }
                 }
             }
-            if cfg.standard && members.is_empty(){return Err(format!("策略组为空: {}",g.name))}
+            if cfg.standard && members.is_empty() {
+                return Err(format!("策略组为空: {}", g.name));
+            }
             // Never send a scoped pool's traffic to another source or DIRECT
             // if its subscription is removed or the filter becomes empty.
             let empty_exit = if g.source_id.is_some()
@@ -520,19 +539,21 @@ impl ProxyManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| "测速已停止")?;
-            tasks.spawn(crate::tls::ROOTS.scope(crate::tls::root_store(),async move {
-                let _slot = slot;
-                let ms = match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    probe_outbound(ob.as_ref(), &url),
-                )
-                .await
-                {
-                    Ok(Ok(probe)) => probe.millis as i64,
-                    _ => -1,
-                };
-                (name, ms)
-            }));
+            tasks.spawn(
+                crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
+                    let _slot = slot;
+                    let ms = match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        probe_outbound(ob.as_ref(), &url),
+                    )
+                    .await
+                    {
+                        Ok(Ok(probe)) => probe.millis as i64,
+                        _ => -1,
+                    };
+                    (name, ms)
+                }),
+            );
             if tasks.len() >= 4 {
                 let (name, ms) = tasks
                     .join_next()
@@ -546,7 +567,10 @@ impl ProxyManager {
             let (name, ms) = result.map_err(|_| "测速任务异常")?;
             results.insert(name, ms);
         }
-        self.latencies.write().unwrap().extend(results.iter().map(|(name, ms)| (name.clone(), *ms)));
+        self.latencies
+            .write()
+            .unwrap()
+            .extend(results.iter().map(|(name, ms)| (name.clone(), *ms)));
         g.finish_check(&results);
         Ok(results)
     }

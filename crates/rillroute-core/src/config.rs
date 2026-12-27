@@ -45,7 +45,7 @@ pub enum RulePreset {
     Custom,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default,PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Node {
     pub name: String,
     #[serde(rename = "type")]
@@ -152,7 +152,9 @@ impl Node {
             self.kind.as_str(),
             "anytls" | "trojan" | "hysteria2" | "tuic"
         ) || (matches!(self.kind.as_str(), "vless" | "vmess" | "socks5" | "http") && self.tls)
-            || (self.kind == "ss" && self.plugin.as_deref() == Some("v2ray-plugin") && self.plugin_tls)
+            || (self.kind == "ss"
+                && self.plugin.as_deref() == Some("v2ray-plugin")
+                && self.plugin_tls)
     }
 
     pub fn pin_endpoint(&self) -> String {
@@ -439,7 +441,8 @@ impl Default for SniffConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MixedConfig {
- #[serde(skip)] pub users:std::sync::Arc<HashMap<String,String>>,
+    #[serde(skip)]
+    pub users: std::sync::Arc<HashMap<String, String>>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_mixed_port")]
@@ -464,7 +467,8 @@ impl Default for MixedConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            users:Default::default(),port: 7890,
+            users: Default::default(),
+            port: 7890,
             allow_lan: true,
             allowed_client: String::new(),
             require_auth: false,
@@ -520,17 +524,17 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
- #[serde(skip)]
- pub listeners:Vec<(Listener,std::net::SocketAddr)>,
- #[serde(skip)]
- pub controller:Option<std::net::SocketAddr>,
- #[serde(skip)]
- pub standard:bool,
+    #[serde(skip)]
+    pub listeners: Vec<(Listener, std::net::SocketAddr)>,
+    #[serde(skip)]
+    pub controller: Option<std::net::SocketAddr>,
+    #[serde(skip)]
+    pub standard: bool,
 
- #[serde(skip)]
- pub local_providers:HashMap<String,String>,
- #[serde(skip)]
- pub log_level:String,
+    #[serde(skip)]
+    pub local_providers: HashMap<String, std::sync::Arc<str>>,
+    #[serde(skip)]
+    pub log_level: String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -581,7 +585,11 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            listeners:Vec::new(),controller:None,standard:false,local_providers:HashMap::new(),log_level:"info".into(),
+            listeners: Vec::new(),
+            controller: None,
+            standard: false,
+            local_providers: HashMap::new(),
+            log_level: "info".into(),
             enabled: false,
             mode: RunMode::Rule,
             default_group: "PROXY".to_string(),
@@ -704,12 +712,10 @@ impl AppConfig {
         let _ = fs::create_dir_all(dir);
         let tmp = dir.join(format!(".config-{}.tmp", std::process::id()));
         let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
-        f.write_all(&data)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("写入配置失败: {e}")
-            })?;
+        f.write_all(&data).and_then(|_| f.sync_all()).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("写入配置失败: {e}")
+        })?;
         drop(f);
         #[cfg(unix)]
         {
@@ -753,5 +759,11 @@ pub fn compute_skip_binding(source_id: &str, source_url: &str, node: &Node) -> S
     hex::encode(h.finalize())
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
-pub enum Listener{Mixed,Http,Socks,Dns,Redirect}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Listener {
+    Mixed,
+    Http,
+    Socks,
+    Dns,
+    Redirect,
+}

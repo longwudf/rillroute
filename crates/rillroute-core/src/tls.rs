@@ -1,30 +1,43 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
 use sha2::{Digest, Sha256};
 use std::io::BufReader;
-use std::sync::{Arc,OnceLock};
+use std::sync::{Arc, OnceLock};
 use x509_parser::prelude::*;
 tokio::task_local! {pub(crate) static ROOTS: Arc<RootCertStore>;}
-pub fn roots(pem:&[u8])->Result<Arc<RootCertStore>,String>{
- let mut store=RootCertStore::empty();
- store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
- if !pem.is_empty(){
- let mut count=0;
- for cert in rustls_pemfile::certs(&mut &pem[..]){
- store.add(cert.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
- count+=1;
- }
- if count==0{return Err("CA 文件不含证书".into())}
- }
- Ok(Arc::new(store))
+pub fn roots(pem: &[u8]) -> Result<Arc<RootCertStore>, String> {
+    let mut store = RootCertStore::empty();
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !pem.is_empty() {
+        let mut count = 0;
+        for cert in rustls_pemfile::certs(&mut &pem[..]) {
+            store
+                .add(cert.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err("CA 文件不含证书".into());
+        }
+    }
+    Ok(Arc::new(store))
 }
-pub fn root_store()->Arc<RootCertStore>{
- static DEFAULT:OnceLock<Arc<RootCertStore>>=OnceLock::new();
- ROOTS.try_with(Arc::clone).unwrap_or_else(|_|DEFAULT.get_or_init(||roots(&[]).unwrap()).clone())
+pub fn root_store() -> Arc<RootCertStore> {
+    static DEFAULT: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    ROOTS
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| DEFAULT.get_or_init(|| roots(&[]).unwrap()).clone())
 }
-pub(crate) fn spawn<F:std::future::Future+Send+'static>(task:F)->tokio::task::JoinHandle<F::Output> where F::Output:Send+'static{
- tokio::spawn(ROOTS.scope(root_store(),task))
+pub(crate) fn spawn<F: std::future::Future + Send + 'static>(
+    task: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F::Output: Send + 'static,
+{
+    tokio::spawn(ROOTS.scope(root_store(), task))
 }
 pub fn normalize_fingerprint(raw: &str) -> Result<String, String> {
     let clean: String = raw

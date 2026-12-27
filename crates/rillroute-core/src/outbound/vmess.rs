@@ -84,7 +84,7 @@ fn sha256_16(data: &[u8]) -> [u8; 16] {
 
 fn chacha_key_from_16(k16: &[u8; 16]) -> [u8; 32] {
     let h1 = Md5::digest(k16);
-    let h2 = Md5::digest(&h1);
+    let h2 = Md5::digest(h1);
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&h1);
     out[16..].copy_from_slice(&h2);
@@ -125,7 +125,8 @@ pub struct VmessOutbound {
 impl VmessOutbound {
     pub fn new(node: Node, ctx: DialContext) -> Result<Self, String> {
         let uid_str = node.uuid.as_deref().unwrap_or("");
-        let parsed = uuid::Uuid::parse_str(uid_str).map_err(|_| "VMess UUID 格式无效".to_string())?;
+        let parsed =
+            uuid::Uuid::parse_str(uid_str).map_err(|_| "VMess UUID 格式无效".to_string())?;
         let mut md5 = Md5::new();
         md5.update(parsed.as_bytes());
         md5.update(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
@@ -149,7 +150,10 @@ impl Outbound for VmessOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let base = self.ctx.dial_server(&self.node.server, self.node.port).await?;
+            let base = self
+                .ctx
+                .dial_server(&self.node.server, self.node.port)
+                .await?;
             let mut stream = apply_transport(
                 base,
                 &self.node,

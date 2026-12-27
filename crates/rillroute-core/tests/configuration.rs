@@ -1,0 +1,66 @@
+#![cfg(feature = "yaml")]
+use rillroute_core::{Config, Engine};
+
+#[cfg(all(feature = "quic", feature = "dns", feature = "embedded-geosite"))]
+#[test]
+fn all_protocols_build_offline() {
+    let cfg=Config::from_yaml(r#"
+mixed-port: 7890
+authentication: ["alice:test","bob:test"]
+proxies:
+ - {name: S, type: socks5, server: socks.example.org, port: 1080, dialer-proxy: H}
+ - {name: H, type: http, server: http.example.org, port: 8080, dialer-proxy: SS}
+ - {name: SS, type: ss, server: ss.example.org, port: 443, cipher: aes-128-gcm, password: test}
+ - {name: T, type: trojan, server: t.example.org, port: 443, password: test}
+ - {name: VM, type: vmess, server: vm.example.org, port: 443, uuid: 99999999-0000-4000-8000-000000000001, cipher: auto}
+ - {name: VL, type: vless, server: vl.example.org, port: 443, uuid: 99999999-0000-4000-8000-000000000002}
+ - {name: A, type: anytls, server: a.example.org, port: 443, password: test}
+ - {name: HY, type: hysteria2, server: hy.example.org, port: 443, password: test}
+ - {name: TU, type: tuic, server: tu.example.org, port: 443, uuid: 99999999-0000-4000-8000-000000000003, password: test}
+proxy-groups:
+ - {name: G, type: select, proxies: [Auto, Fallback, Pool, DIRECT, REJECT, REJECT-DROP]}
+ - {name: Auto, type: url-test, include-all: true}
+ - {name: Fallback, type: fallback, include-all: true}
+ - {name: Pool, type: load-balance, include-all: true}
+dns:
+ enable: true
+ listen: 127.0.0.1:7874
+ enhanced-mode: fake-ip
+ nameserver: [https://example.org/dns-query, tcp://1.1.1.1]
+ nameserver-policy: {"*.example.org": "udp://1.1.1.1:53"}
+rule-providers:
+ sample: {type: http, behavior: domain, url: "https://example.org/provider.yaml"}
+rules:
+ - RULE-SET,sample,G
+ - GEOSITE,cn,DIRECT
+ - MATCH,G
+"#).unwrap();
+    assert_eq!(cfg.all_nodes().len(), 9);
+    assert_eq!(cfg.groups.len(), 4);
+    Engine::builder(cfg).build().unwrap();
+}
+#[test]
+fn invalid_chains_and_dns_are_rejected() {
+    for line in [
+        "dns: {nameserver: [not-an-ip]}",
+        "proxies: [{name: A, type: http, server: a.example.org, port: 8080, dialer-proxy: A}]",
+        "authentication: [bad]",
+        "rules: [\"RULE-SET,unknown,DIRECT\"]",
+    ] {
+        assert!(
+            Config::from_yaml(&format!("port: 7890\n{line}")).is_err(),
+            "{line}"
+        );
+    }
+}
+#[test]
+fn local_provider_relative_to_config() {
+    let dir = std::env::temp_dir().join(format!("rr-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.yaml");
+    std::fs::write(&path, "payload:\n - '+.example.org'\n").unwrap();
+    let cfg=Config::from_yaml_in("port: 7890\nrule-providers:\n sample: {type: file, behavior: domain, path: sample.yaml}\nrules:\n - RULE-SET,sample,REJECT",&dir).unwrap();
+    Engine::builder(cfg).build().unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

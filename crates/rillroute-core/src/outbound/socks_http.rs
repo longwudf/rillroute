@@ -99,7 +99,10 @@ impl Outbound for Socks5Outbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let mut stream = self.ctx.dial_server(&self.node.server, self.node.port).await?;
+            let mut stream = self
+                .ctx
+                .dial_server(&self.node.server, self.node.port)
+                .await?;
             if self.node.tls {
                 stream = wrap_tls(
                     stream,
@@ -177,7 +180,12 @@ impl Outbound for Socks5Outbound {
                     let mut b = vec![0u8; l[0] as usize + 2];
                     stream.read_exact(&mut b).await?;
                 }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad socks5 atyp")),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bad socks5 atyp",
+                    ))
+                }
             }
             Ok(stream)
         })
@@ -204,7 +212,10 @@ impl Outbound for HttpOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let mut stream = self.ctx.dial_server(&self.node.server, self.node.port).await?;
+            let mut stream = self
+                .ctx
+                .dial_server(&self.node.server, self.node.port)
+                .await?;
             if self.node.tls {
                 stream = wrap_tls(
                     stream,

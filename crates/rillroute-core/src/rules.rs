@@ -59,7 +59,14 @@ pub struct RuleProviderData {
 }
 
 impl RuleProviderData {
-    pub fn matches(&self, domain: &str, dst_ip: Option<IpAddr>, dst_port: u16, src_ip: Option<IpAddr>, src_mac: Option<&str>) -> bool {
+    pub fn matches(
+        &self,
+        domain: &str,
+        dst_ip: Option<IpAddr>,
+        dst_port: u16,
+        src_ip: Option<IpAddr>,
+        src_mac: Option<&str>,
+    ) -> bool {
         if !domain.is_empty() {
             if self.exact_domains.contains(domain) {
                 return true;
@@ -82,7 +89,10 @@ impl RuleProviderData {
     }
 
     pub fn entry_count(&self) -> usize {
-        self.exact_domains.len() + self.suffix_domains.len() + self.cidrs.len() + self.classical.len()
+        self.exact_domains.len()
+            + self.suffix_domains.len()
+            + self.cidrs.len()
+            + self.classical.len()
     }
 }
 
@@ -172,9 +182,13 @@ impl CompiledRule {
             CompiledMatcher::DomainSuffix(s) => {
                 !domain.is_empty() && (domain == s || domain.ends_with(&format!(".{s}")))
             }
-            CompiledMatcher::DomainKeyword(kw) => !domain.is_empty() && domain.contains(kw.as_str()),
+            CompiledMatcher::DomainKeyword(kw) => {
+                !domain.is_empty() && domain.contains(kw.as_str())
+            }
             CompiledMatcher::DomainRegex(re) => !domain.is_empty() && re.is_match(domain),
-            CompiledMatcher::GeoSite(set) => !domain.is_empty() && geosite::catalog().has(set, domain),
+            CompiledMatcher::GeoSite(set) => {
+                !domain.is_empty() && geosite::catalog().has(set, domain)
+            }
             CompiledMatcher::GeoIp(code) => dst_ip.map(|ip| match_geoip(code, ip)).unwrap_or(false),
             CompiledMatcher::IpCidr(net) => dst_ip.map(|ip| net.contains(ip)).unwrap_or(false),
             CompiledMatcher::DstPort(lo, hi) => dst_port >= *lo && dst_port <= *hi,
@@ -213,7 +227,7 @@ pub struct RouteDecision {
 
 #[derive(Clone)]
 pub struct RuleEngine {
- pub standard:bool,
+    pub standard: bool,
     pub(crate) enabled: bool,
     pub mode: RunMode,
     pub default_group: String,
@@ -325,7 +339,8 @@ impl RuleEngine {
             .filter_map(|s| IpNet::parse(s))
             .collect();
         Self {
-            standard:cfg.standard,enabled: cfg.enabled,
+            standard: cfg.standard,
+            enabled: cfg.enabled,
             mode: cfg.mode,
             default_group: cfg.default_group.clone(),
             preset: cfg.rules.preset,
@@ -380,12 +395,16 @@ impl RuleEngine {
         }
 
         if self.standard {
- if mode==RunMode::Global{return decision(&self.default_group,"GLOBAL")}
- for rule in &self.custom_rules {
- if rule.matches(&domain,dst_ip,dst_port,src_ip,src_mac,&self.providers){return decision(&rule.target,&rule.desc)}
- }
- return decision("DIRECT","DIRECT")
- }
+            if mode == RunMode::Global {
+                return decision(&self.default_group, "GLOBAL");
+            }
+            for rule in &self.custom_rules {
+                if rule.matches(&domain, dst_ip, dst_port, src_ip, src_mac, &self.providers) {
+                    return decision(&rule.target, &rule.desc);
+                }
+            }
+            return decision("DIRECT", "DIRECT");
+        }
         // 2. Always protect reserved/private local hostnames & LAN IPs
         if !domain.is_empty() {
             if is_private_domain(&domain) {
@@ -410,7 +429,10 @@ impl RuleEngine {
         if let Some(mac) = src_mac {
             if let Some(target) = self.device_rules.get(mac) {
                 matched_device = true;
-                if self.lan_ac_mode != "whitelist" || target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                if self.lan_ac_mode != "whitelist"
+                    || target.eq_ignore_ascii_case("DIRECT")
+                    || target.eq_ignore_ascii_case("REJECT")
+                {
                     return decision(target, &format!("设备 MAC ({mac})"));
                 }
             }
@@ -420,13 +442,19 @@ impl RuleEngine {
                 let s = sip.to_string();
                 if let Some(target) = self.device_rules.get(&s) {
                     matched_device = true;
-                    if self.lan_ac_mode != "whitelist" || target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                    if self.lan_ac_mode != "whitelist"
+                        || target.eq_ignore_ascii_case("DIRECT")
+                        || target.eq_ignore_ascii_case("REJECT")
+                    {
                         return decision(target, &format!("设备 IP ({s})"));
                     }
                 }
             }
         }
-        if self.lan_ac_mode == "whitelist" && (src_ip.is_some() || src_mac.is_some()) && !matched_device {
+        if self.lan_ac_mode == "whitelist"
+            && (src_ip.is_some() || src_mac.is_some())
+            && !matched_device
+        {
             return decision("DIRECT", "局域网白名单未放行");
         }
 
@@ -501,14 +529,13 @@ impl RuleEngine {
             if self.direct_games && cat.has("games", &domain) {
                 return decision("DIRECT", "游戏平台域名直连");
             }
-            if self.preset != RulePreset::Global {
-                if cat.has("cn", &domain)
+            if self.preset != RulePreset::Global
+                && (cat.has("cn", &domain)
                     || COMPAT_DIRECT
                         .iter()
-                        .any(|s| domain == *s || domain.ends_with(&format!(".{s}")))
-                {
-                    return decision("DIRECT", "GEOSITE,cn");
-                }
+                        .any(|s| domain == *s || domain.ends_with(&format!(".{s}"))))
+            {
+                return decision("DIRECT", "GEOSITE,cn");
             }
             // Application category routing (Telegram > AI > Games > Media(!Games) > Social > Dev > Google)
             for &(cat_id, sets) in APP_GROUP_ORDER {
@@ -556,8 +583,13 @@ impl RuleEngine {
     // Direct changes the egress of a connection, not the address that a
     // rule-routed client caches. This also works on a cold start in Direct.
     pub fn needs_mapping(&self, domain: &str) -> bool {
-        let mode = if self.mode == RunMode::Direct { RunMode::Rule } else { self.mode };
-        self.evaluate_mode(mode, domain, None, 443, None, None).is_proxy
+        let mode = if self.mode == RunMode::Direct {
+            RunMode::Rule
+        } else {
+            self.mode
+        };
+        self.evaluate_mode(mode, domain, None, 443, None, None)
+            .is_proxy
     }
 
     pub fn should_fake_ip(&self, domain: &str) -> bool {
@@ -678,7 +710,10 @@ pub fn parse_rule_provider(behavior: &str, text: &str) -> RuleProviderData {
                     kind: parts[0].to_string(),
                     value: parts[1].to_string(),
                     target: "PROXY".to_string(),
-                    no_resolve: parts.get(2).map(|s| s.eq_ignore_ascii_case("no-resolve")).unwrap_or(false),
+                    no_resolve: parts
+                        .get(2)
+                        .map(|s| s.eq_ignore_ascii_case("no-resolve"))
+                        .unwrap_or(false),
                 };
                 if let Some(compiled) = CompiledRule::compile(&cr) {
                     out.classical.push(compiled);
@@ -739,13 +774,20 @@ mod overview_tests {
 
     #[test]
     fn direct_keeps_rule_mappings_but_changes_egress() {
-        let mut cfg = AppConfig::default();
-        cfg.enabled = true;
+        let mut cfg = AppConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let embedded = cfg!(feature = "embedded-geosite");
         for (mode, preset, proxy) in [
             (RunMode::Direct, RulePreset::BypassCn, [false, false, false]),
             (RunMode::Global, RulePreset::Community, [true, true, true]),
-            (RunMode::Rule, RulePreset::BypassCn, [false, true, true]),
-            (RunMode::Rule, RulePreset::Community, [false, true, false]),
+            (RunMode::Rule, RulePreset::BypassCn, [!embedded, true, true]),
+            (
+                RunMode::Rule,
+                RulePreset::Community,
+                [false, embedded, false],
+            ),
             (RunMode::Rule, RulePreset::Global, [true, true, true]),
             (RunMode::Rule, RulePreset::Custom, [false, false, false]),
         ] {
@@ -753,10 +795,21 @@ mod overview_tests {
             cfg.rules.preset = preset;
             let rules = RuleEngine::compile(&cfg, HashMap::new());
             assert_eq!(cfg.active_target() == "DIRECT", mode == RunMode::Direct);
-            for (host, expected) in ["www.baidu.com", "www.google.com", "unlisted-demo.example.org"].into_iter().zip(proxy) {
+            for (host, expected) in [
+                "www.baidu.com",
+                "www.google.com",
+                "unlisted-demo.example.org",
+            ]
+            .into_iter()
+            .zip(proxy)
+            {
                 let d = rules.evaluate(host, None, 443, None, None);
                 assert_eq!(d.is_proxy, expected, "{mode:?} {preset:?} {host} {d:?}");
-                let mapped = if mode == RunMode::Direct { host != "www.baidu.com" } else { expected };
+                let mapped = if mode == RunMode::Direct {
+                    !embedded || host != "www.baidu.com"
+                } else {
+                    expected
+                };
                 assert_eq!(rules.should_fake_ip(host), mapped);
             }
             assert!(!rules.should_fake_ip("localhost"));

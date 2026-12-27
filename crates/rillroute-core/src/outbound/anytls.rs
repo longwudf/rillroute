@@ -46,7 +46,11 @@ struct AnyTlsSession {
 }
 
 impl AnyTlsSession {
-    async fn connect(node: &Node, ctx: &DialContext, pass_hash: &[u8; 32]) -> io::Result<Arc<Self>> {
+    async fn connect(
+        node: &Node,
+        ctx: &DialContext,
+        pass_hash: &[u8; 32],
+    ) -> io::Result<Arc<Self>> {
         let base = ctx.dial_server(&node.server, node.port).await?;
         let mut tls = wrap_tls(
             base,
@@ -291,12 +295,8 @@ impl AnyTlsOutbound {
     }
 
     async fn acquire_session(&self) -> io::Result<Arc<AnyTlsSession>> {
-        let idle_timeout = Duration::from_secs(
-            self.node
-                .idle_session_timeout
-                .unwrap_or(60)
-                .clamp(5, 3600) as u64,
-        );
+        let idle_timeout =
+            Duration::from_secs(self.node.idle_session_timeout.unwrap_or(60).clamp(5, 3600) as u64);
         if !self.node.disable_reuse {
             let mut guard = self.pool.lock().await;
             guard.retain(|p| p.session.is_alive() && p.last_used.elapsed() < idle_timeout);

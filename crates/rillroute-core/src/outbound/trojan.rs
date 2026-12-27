@@ -35,7 +35,10 @@ impl Outbound for TrojanOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let base = self.ctx.dial_server(&self.node.server, self.node.port).await?;
+            let base = self
+                .ctx
+                .dial_server(&self.node.server, self.node.port)
+                .await?;
             let mut stream = apply_transport(
                 base,
                 &self.node,

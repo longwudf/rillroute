@@ -1,10 +1,10 @@
-use crate::config::{MixedConfig,Listener};
+use crate::config::{Listener, MixedConfig};
 
-use crate::netutil::{PrefixedStream,is_public_ip, TargetAddr};
-use crate::state::State;
 use crate::groups::ProxyManager;
-use crate::rules::RuleEngine;
+use crate::netutil::{is_public_ip, PrefixedStream, TargetAddr};
 use crate::outbound::Outbound;
+use crate::rules::RuleEngine;
+use crate::state::State;
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -14,16 +14,176 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[cfg(all(target_os="linux", feature="redirect"))]
+#[cfg(all(target_os = "linux", feature = "redirect"))]
 mod redirect {
-use super::*;
-use crate::{geosite::is_telegram_ip,netutil::{get_original_dst,sniff_client_hello}};
-pub async fn run_redirect_server(listener: TcpListener, state: Arc<State>, mut probe: crate::health::Inbox) -> io::Result<()> {
+    use super::*;
+    use crate::{
+        geosite::is_telegram_ip,
+        netutil::{get_original_dst, sniff_client_hello},
+    };
+    pub async fn run_redirect_server(
+        listener: TcpListener,
+        state: Arc<State>,
+        mut probe: crate::health::Inbox,
+    ) -> io::Result<()> {
+        loop {
+            let (stream, peer) = tokio::select! {
+                Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
+                result = listener.accept() => result?,
+            };
+            let st = state.clone();
+            let Ok(permit) = st.slots.clone().try_acquire_owned() else {
+                st.telemetry.refused.fetch_add(1, Ordering::Relaxed);
+                st.telemetry.failed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            crate::tls::spawn(async move {
+                let _permit = permit;
+                let mut stop = st.stop.subscribe();
+                if !*stop.borrow() {
+                    tokio::select! {_=stop.changed()=>{},_=handle_redirect_conn(stream,peer,st)=>{}}
+                }
+            });
+        }
+    }
+
+    async fn handle_redirect_conn(
+        client: TcpStream,
+        peer: SocketAddr,
+        state: Arc<State>,
+    ) -> io::Result<()> {
+        let _ = client.set_nodelay(true);
+        let orig = get_original_dst(&client)?;
+        redirect_to(client, peer, orig, state).await
+    }
+
+    async fn redirect_to(
+        mut client: TcpStream,
+        peer: SocketAddr,
+        orig: SocketAddr,
+        state: Arc<State>,
+    ) -> io::Result<()> {
+        if orig.port() == 0 {
+            return Ok(());
+        }
+
+        let client_mac = state.devices.lookup_mac(peer.ip());
+
+        // Resolve Fake-IP (198.18.0.0/16) back to original domain
+        #[cfg(feature = "dns")]
+        let mut fake_ip_pin: Option<std::net::Ipv4Addr> = None;
+        #[cfg(not(feature = "dns"))]
+        let fake_ip_pin: Option<std::net::Ipv4Addr> = None;
+        let mut domain = String::new();
+        let mut via_tag = "透明分流";
+
+        #[cfg(feature = "dns")]
+        if let IpAddr::V4(v4) = orig.ip() {
+            let oct = v4.octets();
+            if oct[0] == 198 && oct[1] == 18 {
+                if let Some(d) = state.dns.fake_pool.lock().unwrap().lookup_and_pin(v4) {
+                    domain = d;
+                    fake_ip_pin = Some(v4);
+                } else {
+                    // Unmapped Fake-IP: reject safely
+                    return Ok(());
+                }
+            } else if is_telegram_ip(orig.ip()) {
+                via_tag = "Telegram IP";
+            }
+        }
+
+        // Ensure Fake-IP unpin on drop
+        #[cfg(feature = "dns")]
+        struct FakeUnpinGuard {
+            state: Arc<State>,
+            ip: Option<std::net::Ipv4Addr>,
+        }
+        #[cfg(feature = "dns")]
+        impl Drop for FakeUnpinGuard {
+            fn drop(&mut self) {
+                if let Some(ip) = self.ip {
+                    self.state.dns.fake_pool.lock().unwrap().unpin(ip);
+                }
+            }
+        }
+        #[cfg(feature = "dns")]
+        let _unpin = FakeUnpinGuard {
+            state: state.clone(),
+            ip: fake_ip_pin,
+        };
+
+        // Retain the original mapping for clients still holding a cached Fake-IP.
+        let mapped_domain = domain.clone();
+
+        // Optional Clash Traffic Sniffing (TLS SNI / HTTP Host)
+        let sniff_cfg = state.current.read().unwrap().config.sniff.clone();
+        let (prefix, sniffed_domain) =
+            if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
+                sniff_client_hello(&mut client, sniff_cfg.sniff_tls, sniff_cfg.sniff_http).await
+            } else {
+                (Vec::new(), None)
+            };
+        if let Some(sd) = sniffed_domain {
+            let skipped = sniff_cfg
+                .skip_domains
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&sd));
+            if !skipped && (domain.is_empty() || sniff_cfg.override_destination) {
+                domain = sd;
+                if fake_ip_pin.is_none() {
+                    via_tag = "嗅探分流";
+                }
+            }
+        }
+
+        if !state.current.read().unwrap().rules.enabled {
+            if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
+                return Ok(());
+            }
+            domain = mapped_domain;
+        }
+        let target = if domain.is_empty() {
+            TargetAddr::Ip(orig)
+        } else {
+            TargetAddr::Domain(domain, orig.port())
+        };
+        let route = FlowRoute {
+            target,
+            original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
+            client: peer.ip(),
+            mac: client_mac,
+            transparent: true,
+        };
+        forward_tcp(
+            PrefixedStream::new(client, prefix),
+            state,
+            route,
+            Protocol::Redirect(via_tag),
+        )
+        .await
+    }
+}
+#[cfg(all(target_os = "linux", feature = "redirect"))]
+pub use redirect::run_redirect_server;
+/// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
+pub async fn run_mixed_server(
+    listener: TcpListener,
+    kind: Listener,
+    state: Arc<State>,
+    mut probe: crate::health::Inbox,
+) -> io::Result<()> {
     loop {
         let (stream, peer) = tokio::select! {
             Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
             result = listener.accept() => result?,
         };
+        let mixed_cfg = state.current.read().unwrap().config.mixed.clone();
+        if !mixed_cfg.enabled
+            || (!mixed_cfg.allow_lan && peer.ip().to_string() != mixed_cfg.allowed_client)
+        {
+            continue;
+        }
         let st = state.clone();
         let Ok(permit) = st.slots.clone().try_acquire_owned() else {
             st.telemetry.refused.fetch_add(1, Ordering::Relaxed);
@@ -32,160 +192,14 @@ pub async fn run_redirect_server(listener: TcpListener, state: Arc<State>, mut p
         };
         crate::tls::spawn(async move {
             let _permit = permit;
-            let mut stop=st.stop.subscribe();
- if !*stop.borrow(){tokio::select!{_=stop.changed()=>{},_=handle_redirect_conn(stream,peer,st)=>{}}}
+            let mut stop = st.stop.subscribe();
+            if !*stop.borrow() {
+                tokio::select! {
+                    _ = stop.changed() => {},
+                    _ = handle_mixed_conn(stream, peer, st, mixed_cfg, kind) => {}
+                }
+            }
         });
-    }
-}
-
-async fn handle_redirect_conn(
-    client: TcpStream,
-    peer: SocketAddr,
-    state: Arc<State>,
-) -> io::Result<()> {
-    let _ = client.set_nodelay(true);
-    let orig = get_original_dst(&client)?;
-    redirect_to(client, peer, orig, state).await
-}
-
-async fn redirect_to(
-    mut client: TcpStream,
-    peer: SocketAddr,
-    orig: SocketAddr,
-    state: Arc<State>,
-) -> io::Result<()> {
-    if orig.port() == 0 {
-        return Ok(());
-    }
-
-    let client_mac = state.devices.lookup_mac(peer.ip());
-
-    // Resolve Fake-IP (198.18.0.0/16) back to original domain
-    let mut fake_ip_pin: Option<std::net::Ipv4Addr> = None;
-    let mut domain = String::new();
-    let mut via_tag = "透明分流";
-
-    #[cfg(feature="dns")]
-    if let IpAddr::V4(v4) = orig.ip() {
-        let oct = v4.octets();
-        if oct[0] == 198 && oct[1] == 18 {
-            if let Some(d) = state.dns.fake_pool.lock().unwrap().lookup_and_pin(v4) {
-                domain = d;
-                fake_ip_pin = Some(v4);
-            } else {
-                // Unmapped Fake-IP: reject safely
-                return Ok(());
-            }
-        } else if is_telegram_ip(orig.ip()) {
-            via_tag = "Telegram IP";
-        }
-    }
-
-    // Ensure Fake-IP unpin on drop
-    #[cfg(feature="dns")]
-    struct FakeUnpinGuard {
-        state: Arc<State>,
-        ip: Option<std::net::Ipv4Addr>,
-    }
-    #[cfg(feature="dns")]
-    impl Drop for FakeUnpinGuard {
-        fn drop(&mut self) {
-            if let Some(ip) = self.ip {
-                self.state.dns.fake_pool.lock().unwrap().unpin(ip);
-            }
-        }
-    }
-    #[cfg(feature="dns")]
-    let _unpin = FakeUnpinGuard {
-        state: state.clone(),
-        ip: fake_ip_pin,
-    };
-
-    // Retain the original mapping for clients still holding a cached Fake-IP.
-    let mapped_domain = domain.clone();
-
-    // Optional Clash Traffic Sniffing (TLS SNI / HTTP Host)
-    let sniff_cfg = state.current.read().unwrap().config.sniff.clone();
-    let (prefix, sniffed_domain) = if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
-        sniff_client_hello(&mut client, sniff_cfg.sniff_tls, sniff_cfg.sniff_http).await
-    } else {
-        (Vec::new(), None)
-    };
-    if let Some(sd) = sniffed_domain {
-        let skipped = sniff_cfg
-            .skip_domains
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&sd));
-        if !skipped && (domain.is_empty() || sniff_cfg.override_destination) {
-            domain = sd;
-            if fake_ip_pin.is_none() {
-                via_tag = "嗅探分流";
-            }
-        }
-    }
-
-    if !state.current.read().unwrap().rules.enabled {
-        if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
-            return Ok(());
-        }
-        domain = mapped_domain;
-    }
-    let target = if domain.is_empty() {
-        TargetAddr::Ip(orig)
-    } else {
-        TargetAddr::Domain(domain, orig.port())
-    };
-    let route = FlowRoute {
-        target,
-        original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
-        client: peer.ip(),
-        mac: client_mac,
-        transparent: true,
-    };
-    forward_tcp(PrefixedStream::new(client, prefix), state, route, Protocol::Redirect(via_tag)).await
-}
-
-}
-#[cfg(all(target_os="linux",feature="redirect"))]
-pub use redirect::run_redirect_server;
-/// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
-pub async fn run_mixed_server(
-    listener:TcpListener,kind:Listener,
-    state: Arc<State>,
-    mut probe:crate::health::Inbox,
-) -> io::Result<()> {
-
-    loop {
-        tokio::select! {
-            Some(ack)=probe.recv()=>{let _=ack.send(());},
-            res = listener.accept() => {
-                let (stream, peer) = match res {
-                    Ok(v) => v,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let mixed_cfg = state.current.read().unwrap().config.mixed.clone();
-                if !mixed_cfg.enabled {
-                    continue;
-                }
-                if !mixed_cfg.allow_lan && peer.ip().to_string() != mixed_cfg.allowed_client {
-                    continue;
-                }
-                let st = state.clone();
-                let Ok(permit) = st.slots.clone().try_acquire_owned() else {
-                    st.telemetry.refused.fetch_add(1, Ordering::Relaxed);
-                    st.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                crate::tls::spawn(async move {
-                    let _permit = permit;
-                    let mut stop=st.stop.subscribe();
- if !*stop.borrow(){tokio::select!{_=stop.changed()=>{},_=handle_mixed_conn(stream,peer,st,mixed_cfg,kind)=>{}}}
-                });
-            }
-        }
     }
 }
 
@@ -193,7 +207,12 @@ fn verify_mixed_auth(cfg: &MixedConfig, user: &str, pass: &str) -> bool {
     if !cfg.require_auth {
         return true;
     }
-    if !cfg.users.is_empty(){return cfg.users.get(user).is_some_and(|hash|*hash==crate::tls::sha256_hex(pass.as_bytes()))}
+    if !cfg.users.is_empty() {
+        return cfg
+            .users
+            .get(user)
+            .is_some_and(|hash| *hash == crate::tls::sha256_hex(pass.as_bytes()));
+    }
     user == cfg.username && crate::tls::sha256_hex(pass.as_bytes()) == cfg.password_sha256
 }
 
@@ -201,7 +220,8 @@ async fn handle_mixed_conn(
     mut client: TcpStream,
     peer: SocketAddr,
     state: Arc<State>,
-    mixed_cfg: MixedConfig,kind:Listener,
+    mixed_cfg: MixedConfig,
+    kind: Listener,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let mut first = [0u8; 1];
@@ -209,7 +229,9 @@ async fn handle_mixed_conn(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed peek timeout"))??;
 
-    if (first[0]==5 && kind==Listener::Http)||(first[0]!=5 && kind==Listener::Socks){return Ok(())}
+    if (first[0] == 5 && kind == Listener::Http) || (first[0] != 5 && kind == Listener::Socks) {
+        return Ok(());
+    }
     if first[0] == 0x05 {
         handle_socks5(client, peer, state, mixed_cfg).await
     } else {
@@ -341,8 +363,14 @@ async fn handle_http_proxy(
         for line in lines.clone() {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("proxy-authorization") {
-                    if let Some(b64) = v.trim().strip_prefix("Basic ").or_else(|| v.trim().strip_prefix("basic ")) {
-                        if let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Some(b64) = v
+                        .trim()
+                        .strip_prefix("Basic ")
+                        .or_else(|| v.trim().strip_prefix("basic "))
+                    {
+                        if let Ok(dec) =
+                            base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                        {
                             if let Ok(s) = std::str::from_utf8(&dec) {
                                 if let Some((u, p)) = s.split_once(':') {
                                     authed = verify_mixed_auth(&cfg, u, p);
@@ -441,10 +469,20 @@ impl FlowRoute {
         let (target, rule) = if self.transparent && !rules.enabled {
             ("DIRECT".to_string(), "已暂停直连".to_string())
         } else if fixed_exit {
-            let name = if mixed.exit_target.is_empty() { &rules.default_group } else { &mixed.exit_target };
+            let name = if mixed.exit_target.is_empty() {
+                &rules.default_group
+            } else {
+                &mixed.exit_target
+            };
             (name.clone(), "固定出口".to_string())
         } else {
-            let d = rules.evaluate(domain, self.original_ip, self.target.port(), Some(self.client), self.mac.as_deref());
+            let d = rules.evaluate(
+                domain,
+                self.original_ip,
+                self.target.port(),
+                Some(self.client),
+                self.mac.as_deref(),
+            );
             (d.target, d.rule)
         };
         let ip_hint = (fixed_exit && domain.is_empty()).then(|| self.target.host_string());
@@ -460,7 +498,7 @@ impl FlowRoute {
 }
 
 enum Protocol {
-    #[cfg(all(target_os="linux",feature="redirect"))]
+    #[cfg(all(target_os = "linux", feature = "redirect"))]
     Redirect(&'static str),
     Socks,
     Connect,
@@ -476,8 +514,9 @@ async fn forward_tcp<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let target=route.target.clone(); let via = match protocol {
-        #[cfg(all(target_os="linux",feature="redirect"))]
+    let target = route.target.clone();
+    let via = match protocol {
+        #[cfg(all(target_os = "linux", feature = "redirect"))]
         Protocol::Redirect(tag) => tag,
         Protocol::Socks => "SOCKS5 代理",
         Protocol::Connect => "HTTP CONNECT",
@@ -485,38 +524,53 @@ where
     };
     // Resolve and subscribe synchronously on the single-threaded runtime.
     // A change during a slow dial must cancel that dial as well as live relays.
-    let (outbound,id,up,down,mut close) = {
- let snap=state.current.read().unwrap(); let (outbound, chain, rule) = route.resolve(
-        &snap.rules,
-        &snap.proxies,
-        &snap.config.mixed,
-        None,
-    );
+    let (outbound, id, up, down, mut close) = {
+        let snap = state.current.read().unwrap();
+        let (outbound, chain, rule) =
+            route.resolve(&snap.rules, &snap.proxies, &snap.config.mixed, None);
 
-    snap.proxies.note_use(&chain);
-    let (id, up, down, close) = state.telemetry.register_flow(
-        route, chain, outbound.name().to_string(), rule, via.to_string(),
-    );
-(outbound,id,up,down,close)};
+        snap.proxies.note_use(&chain);
+        let (id, up, down, close) = state.telemetry.register_flow(
+            route,
+            chain,
+            outbound.name().to_string(),
+            rule,
+            via.to_string(),
+        );
+        (outbound, id, up, down, close)
+    };
+    // Cancellation during a dial or shutdown must also unregister the flow.
+    struct FlowGuard<'a>(&'a crate::telemetry::Telemetry, u64);
+    impl Drop for FlowGuard<'_> {
+        fn drop(&mut self) {
+            self.0.finish_flow(self.1)
+        }
+    }
+    let _flow = FlowGuard(&state.telemetry, id);
     let transfer = async {
-        let mut remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-                let error: &[u8] = match protocol {
-                    #[cfg(all(target_os="linux",feature="redirect"))]
-        Protocol::Redirect(_) => return Ok(()),
-                    Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
-                    _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
-                };
-                return client.write_all(error).await;
-            }
-        };
+        let mut remote =
+            match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
+                    let error: &[u8] = match protocol {
+                        #[cfg(all(target_os = "linux", feature = "redirect"))]
+                        Protocol::Redirect(_) => return Ok(()),
+                        Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
+                        _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    };
+                    return client.write_all(error).await;
+                }
+            };
         match protocol {
-            #[cfg(all(target_os="linux",feature="redirect"))]
-        Protocol::Redirect(_) => {}
+            #[cfg(all(target_os = "linux", feature = "redirect"))]
+            Protocol::Redirect(_) => {}
             Protocol::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
-            Protocol::Connect => client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
+            Protocol::Connect => {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?
+            }
             Protocol::Http(request) => remote.write_all(&request).await?,
         }
         state.telemetry.mark_connected(id);
@@ -529,13 +583,11 @@ where
         );
         Ok(())
     };
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = &mut close => Ok(()),
         result = transfer => result,
-    };
-    state.telemetry.finish_flow(id);
-    result
+    }
 }
 
 async fn copy_counted<R, W>(

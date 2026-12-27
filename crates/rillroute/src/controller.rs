@@ -1,86 +1,219 @@
-use rillroute_core::{EngineHandle,config::{RunMode,GroupKind}};
-use serde_json::{json,Value};
-use std::{sync::atomic::Ordering,io};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpStream,sync::{mpsc,oneshot}};
+use rillroute_core::{
+    config::{GroupKind, RunMode},
+    EngineHandle,
+};
+use serde_json::{json, Value};
+use std::{io, sync::atomic::Ordering};
 use subtle::ConstantTimeEq;
-type Reload=mpsc::Sender<oneshot::Sender<Result<(),String>>>;
-async fn reply(s:&mut TcpStream,code:u16,v:Value)->io::Result<()>{
- let body=if code==204{vec![]}else{serde_json::to_vec(&v)?};
- let status=match code{200=>"OK",204=>"No Content",401=>"Unauthorized",403=>"Forbidden",404=>"Not Found",503=>"Service Unavailable",_=>"Bad Request"};
- s.write_all(format!("HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
- s.write_all(&body).await
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+};
+type Reload = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
+async fn reply(s: &mut TcpStream, code: u16, v: Value) -> io::Result<()> {
+    let body = if code == 204 {
+        vec![]
+    } else {
+        serde_json::to_vec(&v)?
+    };
+    let status = match code {
+        200 => "OK",
+        204 => "No Content",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        503 => "Service Unavailable",
+        _ => "Bad Request",
+    };
+    s.write_all(format!("HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
+    s.write_all(&body).await
 }
-pub async fn serve(mut stream:TcpStream,h:EngineHandle,tx:Reload)->io::Result<()>{
- let mut raw=Vec::new();
- let mut chunk=[0;1024];
- let end=loop{
- let n=stream.read(&mut chunk).await?;
- if n==0||raw.len()+n>16384{return Ok(())}
- raw.extend_from_slice(&chunk[..n]);
- if let Some(i)=raw.windows(4).position(|x|x==b"\r\n\r\n"){break i+4}
- };
- let mut lines=std::str::from_utf8(&raw[..end]).unwrap_or("").lines();
- let mut request=lines.next().unwrap_or("").split_whitespace();
- let method=request.next().unwrap_or("");
- let uri=request.next().unwrap_or("");
- let mut token="";let mut length=0;let mut origin=None;let mut host="";
- for line in lines{
- if let Some((k,v))=line.split_once(':'){match k.to_ascii_lowercase().as_str(){
- "authorization"=>token=v.trim().strip_prefix("Bearer ").unwrap_or(""),
- "content-length"=>length=v.trim().parse::<usize>().unwrap_or(usize::MAX),
- "transfer-encoding"=>return Ok(()),
- "origin"=>origin=Some(v.trim()),
- "host"=>host=v.trim(),
- _=>{}
- }}
- }
- if origin.is_some_and(|o|o.strip_prefix("http://")!=Some(host)){return reply(&mut stream,403,json!({})).await}
- if length>65536{return reply(&mut stream,400,json!({})).await}
- let mut body=raw[end..].to_vec();let n=body.len().min(length);body.resize(length,0);stream.read_exact(&mut body[n..]).await?;
- let secret=h.config().controller_secret;
- if !secret.is_empty() && !bool::from(secret.as_bytes().ct_eq(token.as_bytes())){return reply(&mut stream,401,json!({})).await}
- let (path,query)=uri.split_once('?').unwrap_or((uri,""));
- let result=dispatch(method,path,query,&body,&h,tx).await;
- let (code,value)=result.unwrap_or_else(|e|(400,json!({"message":e})));
- reply(&mut stream,code,value).await
+pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Result<()> {
+    let mut raw = Vec::new();
+    let mut chunk = [0; 1024];
+    let end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 || raw.len() + n > 16384 {
+            return Ok(());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(i) = raw.windows(4).position(|x| x == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let mut lines = std::str::from_utf8(&raw[..end]).unwrap_or("").lines();
+    let mut request = lines.next().unwrap_or("").split_whitespace();
+    let method = request.next().unwrap_or("");
+    let uri = request.next().unwrap_or("");
+    let mut token = "";
+    let mut length = 0;
+    let mut origin = None;
+    let mut host = "";
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.to_ascii_lowercase().as_str() {
+                "authorization" => token = v.trim().strip_prefix("Bearer ").unwrap_or(""),
+                "content-length" => length = v.trim().parse::<usize>().unwrap_or(usize::MAX),
+                "transfer-encoding" => return Ok(()),
+                "origin" => origin = Some(v.trim()),
+                "host" => host = v.trim(),
+                _ => {}
+            }
+        }
+    }
+    if origin.is_some_and(|o| o.strip_prefix("http://") != Some(host)) {
+        return reply(&mut stream, 403, json!({})).await;
+    }
+    if length > 65536 {
+        return reply(&mut stream, 400, json!({})).await;
+    }
+    let mut body = raw[end..].to_vec();
+    let n = body.len().min(length);
+    body.resize(length, 0);
+    stream.read_exact(&mut body[n..]).await?;
+    let secret = h.controller_secret();
+    if !secret.is_empty() && !bool::from(secret.as_bytes().ct_eq(token.as_bytes())) {
+        return reply(&mut stream, 401, json!({})).await;
+    }
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let result = dispatch(method, path, query, &body, &h, tx).await;
+    let (code, value) = result.unwrap_or_else(|e| (400, json!({"message":e})));
+    reply(&mut stream, code, value).await
 }
-fn decode(s:&str)->String{percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()}
-async fn dispatch(method:&str,path:&str,query:&str,body:&[u8],h:&EngineHandle,tx:Reload)->Result<(u16,Value),String>{
- let t=h.telemetry();
- let ok=(204,Value::Null);
- let missing=(404,json!({"message":"Not found"}));
- let field=|k:&str|serde_json::from_slice::<Value>(body).ok().and_then(|v|v[k].as_str().map(String::from)).ok_or_else(||format!("缺少 {k}"));
- let value=match(method,path){
- ("GET","/version")=>json!({"version":concat!("RillRoute ",env!("CARGO_PKG_VERSION"))}),
- ("GET","/health")=>{let alive=h.healthy().await;return Ok((if alive{200}else{503},json!({"ok":alive})))}
- ("GET","/configs")=>{let cfg=h.config();let mut v=json!({"mode":cfg.mode,"log-level":cfg.log_level,"allow-lan":false});
- for (kind,a) in cfg.listeners{use rillroute_core::config::Listener::*;
- let k=match kind{Mixed=>"mixed-port",Http=>"port",Socks=>"socks-port",Redirect=>"redir-port",Dns=>continue};
- v[k]=json!(a.port());if !a.ip().is_loopback(){v["allow-lan"]=json!(true)}}
- v}
- ("PATCH","/configs")=>{let mut cfg=h.config();cfg.mode=match field("mode")?.to_ascii_lowercase().as_str(){"direct"=>RunMode::Direct,"global"=>RunMode::Global,"rule"=>RunMode::Rule,_=>return Err("mode 无效".into())};h.reload(cfg).await?;return Ok(ok)}
- ("PUT","/configs")=>{if !body.is_empty()&&serde_json::from_slice::<Value>(body).ok()!=Some(json!({})){return Err("仅允许重载启动配置文件".into())}
- let (reply,rx)=oneshot::channel();tx.try_send(reply).map_err(|_|"重载队列已满")?;rx.await.map_err(|_|"引擎已停止")??;return Ok(ok)}
- ("GET","/rules")=>json!({"rules":h.config().rules.custom_rules.iter().map(|r|json!({"type":r.kind,"payload":r.value,"proxy":r.target})).collect::<Vec<_>>()}),
- ("GET","/providers/rules")=>{let mut p=json!({});for r in h.config().rules.providers{p[&r.name]=json!({"name":r.name,"behavior":r.behavior,"ruleCount":r.count,"updatedAt":r.updated_at});}json!({"providers":p})}
- ("GET","/connections")=>json!({"uploadTotal":t.up_total.load(Ordering::Relaxed),"downloadTotal":t.down_total.load(Ordering::Relaxed),"connections":t.snapshot_flows().into_iter().map(|f|json!({"id":f.id.to_string(),"metadata":{"network":"tcp","host":f.host,"sourceIP":f.client,"destinationPort":f.port.to_string(),"type":f.via},"upload":f.up,"download":f.down,"chains":[f.node],"rule":f.rule})).collect::<Vec<_>>()}),
- ("DELETE","/connections")=>{t.disconnect_all();return Ok(ok)}
- ("DELETE",p) if p.starts_with("/connections/")=>return Ok(if t.disconnect_flow(p[13..].parse().map_err(|_|"ID 无效")?){ok}else{missing}),
- ("PUT",p) if p.starts_with("/proxies/")=>{h.select_proxy(&decode(&p[9..]),&field("name")?)?;return Ok(ok)}
- ("GET",p) if p.starts_with("/proxies/")&&p.ends_with("/delay")&&p.len()>15=>{
- let url=query.split('&').find_map(|s|s.strip_prefix("url=")).map(decode).unwrap_or_else(||h.config().test_url);
- let delay=h.delay(&decode(&p[9..p.len()-6]),&url).await?;
- json!({"delay":delay})}
- ("GET",p) if p=="/proxies"||p.starts_with("/proxies/")=>{
- let pm=h.proxies();let mut map=json!({});
- for (name,out) in &pm.outbounds{map[name]=json!({"name":name,"type":out.kind(),"udp":false,"history":[]});}
- for g in pm.snapshots(){
- let kind=match g.kind{GroupKind::Select=>"Selector",GroupKind::Fallback=>"Fallback",GroupKind::UrlTest=>"URLTest",GroupKind::LoadBalance=>"LoadBalance"};
- map[&g.name]=json!({"name":g.name,"type":kind,"now":g.now,"all":g.all,"history":[]});
- }
- if p=="/proxies"{json!({"proxies":map})}else{let name=decode(&p[9..]);if map[&name].is_null(){return Ok(missing)}map[&name].take()}
- }
- _=>return Ok(missing)
- };
- Ok((200,value))
+fn decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+async fn dispatch(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    h: &EngineHandle,
+    tx: Reload,
+) -> Result<(u16, Value), String> {
+    let t = h.telemetry();
+    let ok = (204, Value::Null);
+    let missing = (404, json!({"message":"Not found"}));
+    let field = |k: &str| {
+        serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v[k].as_str().map(String::from))
+            .ok_or_else(|| format!("缺少 {k}"))
+    };
+    let value = match (method, path) {
+        ("GET", "/version") => json!({"version":concat!("RillRoute ",env!("CARGO_PKG_VERSION"))}),
+        ("GET", "/health") => {
+            let alive = h.healthy().await;
+            return Ok((if alive { 200 } else { 503 }, json!({"ok":alive})));
+        }
+        ("GET", "/configs") => {
+            let cfg = h.config();
+            let mut v = json!({"mode":cfg.mode,"log-level":cfg.log_level,"allow-lan":false});
+            for (kind, a) in cfg.listeners {
+                use rillroute_core::config::Listener::*;
+                let k = match kind {
+                    Mixed => "mixed-port",
+                    Http => "port",
+                    Socks => "socks-port",
+                    Redirect => "redir-port",
+                    Dns => continue,
+                };
+                v[k] = json!(a.port());
+                if !a.ip().is_loopback() {
+                    v["allow-lan"] = json!(true)
+                }
+            }
+            v
+        }
+        ("PATCH", "/configs") => {
+            let mut cfg = h.config();
+            cfg.mode = match field("mode")?.to_ascii_lowercase().as_str() {
+                "direct" => RunMode::Direct,
+                "global" => RunMode::Global,
+                "rule" => RunMode::Rule,
+                _ => return Err("mode 无效".into()),
+            };
+            h.reload(cfg).await?;
+            return Ok(ok);
+        }
+        ("PUT", "/configs") => {
+            if !body.is_empty() && serde_json::from_slice::<Value>(body).ok() != Some(json!({})) {
+                return Err("仅允许重载启动配置文件".into());
+            }
+            let (reply, rx) = oneshot::channel();
+            tx.try_send(reply).map_err(|_| "重载队列已满")?;
+            rx.await.map_err(|_| "引擎已停止")??;
+            return Ok(ok);
+        }
+        ("GET", "/rules") => {
+            json!({"rules":h.config().rules.custom_rules.iter().map(|r|json!({"type":r.kind,"payload":r.value,"proxy":r.target})).collect::<Vec<_>>()})
+        }
+        ("GET", "/providers/rules") => {
+            let mut p = json!({});
+            for r in h.config().rules.providers {
+                p[&r.name] = json!({"name":r.name,"behavior":r.behavior,"ruleCount":r.count,"updatedAt":r.updated_at});
+            }
+            json!({"providers":p})
+        }
+        ("GET", "/connections") => {
+            json!({"uploadTotal":t.up_total.load(Ordering::Relaxed),"downloadTotal":t.down_total.load(Ordering::Relaxed),"connections":t.snapshot_flows().into_iter().map(|f|json!({"id":f.id.to_string(),"metadata":{"network":"tcp","host":f.host,"sourceIP":f.client,"destinationPort":f.port.to_string(),"type":f.via},"upload":f.up,"download":f.down,"chains":[f.node],"rule":f.rule})).collect::<Vec<_>>()})
+        }
+        ("DELETE", "/connections") => {
+            t.disconnect_all();
+            return Ok(ok);
+        }
+        ("DELETE", p) if p.starts_with("/connections/") => {
+            return Ok(
+                if t.disconnect_flow(p[13..].parse().map_err(|_| "ID 无效")?) {
+                    ok
+                } else {
+                    missing
+                },
+            )
+        }
+        ("PUT", p) if p.starts_with("/proxies/") => {
+            h.select_proxy(&decode(&p[9..]), &field("name")?)?;
+            return Ok(ok);
+        }
+        ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") && p.len() > 15 => {
+            let url = query
+                .split('&')
+                .find_map(|s| s.strip_prefix("url="))
+                .map(decode)
+                .unwrap_or_else(|| h.config().test_url);
+            let delay = h.delay(&decode(&p[9..p.len() - 6]), &url).await?;
+            json!({"delay":delay})
+        }
+        ("GET", p) if p == "/proxies" || p.starts_with("/proxies/") => {
+            let pm = h.proxies();
+            let mut map = json!({});
+            for (name, out) in &pm.outbounds {
+                map[name] = json!({"name":name,"type":out.kind(),"udp":false,"history":[]});
+            }
+            for g in pm.snapshots() {
+                let kind = match g.kind {
+                    GroupKind::Select => "Selector",
+                    GroupKind::Fallback => "Fallback",
+                    GroupKind::UrlTest => "URLTest",
+                    GroupKind::LoadBalance => "LoadBalance",
+                };
+                map[&g.name] =
+                    json!({"name":g.name,"type":kind,"now":g.now,"all":g.all,"history":[]});
+            }
+            if p == "/proxies" {
+                json!({"proxies":map})
+            } else {
+                let name = decode(&p[9..]);
+                if map[&name].is_null() {
+                    return Ok(missing);
+                }
+                map[&name].take()
+            }
+        }
+        _ => return Ok(missing),
+    };
+    Ok((200, value))
 }

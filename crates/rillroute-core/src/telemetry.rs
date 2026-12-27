@@ -1,4 +1,3 @@
-
 use crate::inbound::FlowRoute;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -114,7 +113,10 @@ impl Telemetry {
     }
 
     pub fn core_uptime(&self) -> u64 {
-        self.enabled_since.lock().unwrap().map_or(0, |t| t.elapsed().as_secs())
+        self.enabled_since
+            .lock()
+            .unwrap()
+            .map_or(0, |t| t.elapsed().as_secs())
     }
 
     pub fn register_flow(
@@ -162,7 +164,13 @@ impl Telemetry {
     }
 
     pub fn finish_flow(&self, id: u64) {
-        if self.flows.lock().unwrap().remove(&id).is_some_and(|f| f.connected) {
+        if self
+            .flows
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .is_some_and(|f| f.connected)
+        {
             self.active.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -184,15 +192,22 @@ impl Telemetry {
         proxies: &crate::groups::ProxyManager,
         mixed: &crate::config::MixedConfig,
     ) -> usize {
- self.recheck_changed(rules,proxies,mixed,&std::collections::HashSet::new())
- }
- pub(crate) fn recheck_changed(&self,rules:&crate::rules::RuleEngine,proxies:&crate::groups::ProxyManager,mixed:&crate::config::MixedConfig,changed:&std::collections::HashSet<String>)->usize{
+        self.recheck_changed(rules, proxies, mixed, &std::collections::HashSet::new())
+    }
+    pub(crate) fn recheck_changed(
+        &self,
+        rules: &crate::rules::RuleEngine,
+        proxies: &crate::groups::ProxyManager,
+        mixed: &crate::config::MixedConfig,
+        changed: &std::collections::HashSet<String>,
+    ) -> usize {
         let mut count = 0;
         for flow in self.flows.lock().unwrap().values_mut() {
             if flow.close_tx.is_none() {
                 continue;
             }
-            let (outbound, chain, rule) = flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
+            let (outbound, chain, rule) =
+                flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
             if outbound.name() == flow.node && !changed.contains(&flow.node) {
                 // A different rule or group can still reach the same real exit.
                 flow.chain = chain;
@@ -234,7 +249,7 @@ impl Telemetry {
                 age: f.started.elapsed().as_secs(),
             })
             .collect();
-        rows.sort_by(|a, b| b.id.cmp(&a.id));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.id));
         rows
     }
 
@@ -334,7 +349,6 @@ impl Telemetry {
     pub fn clear_events(&self) {
         self.events.lock().unwrap().clear();
     }
-
 }
 #[cfg(test)]
 mod timer_tests {

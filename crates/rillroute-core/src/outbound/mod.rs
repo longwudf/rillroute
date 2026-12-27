@@ -1,5 +1,5 @@
 pub mod anytls;
-#[cfg(feature="quic")]
+#[cfg(feature = "quic")]
 pub mod quic;
 pub mod shadowsocks;
 pub mod socks_http;
@@ -59,9 +59,9 @@ pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>,
         "vmess" => Ok(Arc::new(vmess::VmessOutbound::new(node, ctx)?)),
         "vless" => Ok(Arc::new(vless::VlessOutbound::new(node, ctx)?)),
         "anytls" => Ok(Arc::new(anytls::AnyTlsOutbound::new(node, ctx))),
-#[cfg(feature="quic")]
+        #[cfg(feature = "quic")]
         "hysteria2" => Ok(Arc::new(quic::Hysteria2Outbound::new(node, ctx))),
-#[cfg(feature="quic")]
+        #[cfg(feature = "quic")]
         "tuic" => Ok(Arc::new(quic::TuicOutbound::new(node, ctx)?)),
         other => Err(format!("不支持的协议类型: {other}")),
     }
@@ -74,7 +74,10 @@ pub struct ProbeResult {
 }
 
 /// Real end-to-end HTTPS 204 / HTTP connectivity probe through an Outbound adapter.
-pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<ProbeResult, String> {
+pub async fn probe_outbound(
+    outbound: &dyn Outbound,
+    test_url: &str,
+) -> Result<ProbeResult, String> {
     let parsed = url::Url::parse(test_url)
         .unwrap_or_else(|_| url::Url::parse("https://www.gstatic.com/generate_204").unwrap());
     let host = parsed.host_str().unwrap_or("www.gstatic.com").to_string();
@@ -125,9 +128,15 @@ pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<P
         .map_err(|_| "读取测试响应失败".to_string())?;
     let mut parts = line.split_ascii_whitespace();
     let valid_http = matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1" | "HTTP/2"));
-    let code = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-    if !valid_http || !line.ends_with('\n') || !(200..400).contains(&code)
-        || (test_url.contains("generate_204") && !matches!(code, 200 | 204)) {
+    let code = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !valid_http
+        || !line.ends_with('\n')
+        || !(200..400).contains(&code)
+        || (test_url.contains("generate_204") && !matches!(code, 200 | 204))
+    {
         return Err("测试站点未返回预期状态码".into());
     }
     Ok(ProbeResult {

@@ -1,4 +1,3 @@
-
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -191,7 +190,7 @@ pub fn normalize_mac(s: &str) -> Option<String> {
 }
 
 /// Linux IPv4 netfilter REDIRECT original destination (SO_ORIGINAL_DST = 80).
-#[cfg(all(target_os="linux",feature="redirect"))]
+#[cfg(all(target_os = "linux", feature = "redirect"))]
 pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
     use std::os::unix::io::AsRawFd;
     #[repr(C)]
@@ -297,7 +296,11 @@ pub async fn resolve_host_ips(
 }
 
 /// Minimal pure-Rust UDP DNS A/AAAA query helper (zero extra dependencies).
-pub async fn dns_query_simple(server: SocketAddr, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+pub async fn dns_query_simple(
+    server: SocketAddr,
+    host: &str,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
     let mut pkt = Vec::with_capacity(64);
     let txid: u16 = rand::random();
     pkt.extend_from_slice(&txid.to_be_bytes());

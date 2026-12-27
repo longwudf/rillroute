@@ -58,9 +58,7 @@ impl PureQuicClientConfig {
             .cipher_suites
             .iter()
             .find_map(|cs| match (cs.suite(), cs.tls13()) {
-                (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => {
-                    suite.quic_suite()
-                }
+                (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => suite.quic_suite(),
                 _ => None,
             })
             .ok_or_else(|| "TLS13_AES_128_GCM_SHA256 QUIC suite unavailable".to_string())?;
@@ -227,7 +225,8 @@ impl Session for PureTlsSession {
             Some(x) => x,
             None => return false,
         };
-        let mut pseudo_packet = Vec::with_capacity(header.len() + payload.len() + orig_dst_cid.len() + 1);
+        let mut pseudo_packet =
+            Vec::with_capacity(header.len() + payload.len() + orig_dst_cid.len() + 1);
         pseudo_packet.push(orig_dst_cid.len() as u8);
         pseudo_packet.extend_from_slice(orig_dst_cid);
         pseudo_packet.extend_from_slice(header);

@@ -35,6 +35,12 @@ pub struct FakeIpPool {
     pub pool_full_count: u64,
 }
 
+impl Default for FakeIpPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FakeIpPool {
     pub fn new() -> Self {
         Self {
@@ -134,6 +140,9 @@ impl FakeIpPool {
         before.saturating_sub(self.by_ip.len())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn len(&self) -> usize {
         self.by_ip.len()
     }
@@ -166,7 +175,11 @@ impl DnsServerState {
     pub fn new(upstream_dns: SocketAddr, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) -> Self {
         Self {
             upstream_dns,
-            policy: watch::channel(Arc::new(DnsPolicy { config: dns_cfg, rules })).0,
+            policy: watch::channel(Arc::new(DnsPolicy {
+                config: dns_cfg,
+                rules,
+            }))
+            .0,
             fake_pool: Mutex::new(FakeIpPool::new()),
             cache: Mutex::new(HashMap::new()),
             hits_proxy: AtomicU64::new(0),
@@ -178,12 +191,21 @@ impl DnsServerState {
     }
 
     pub fn update(&self, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) {
- {
- let old=self.policy.borrow();
- let a=&old.config;
- if a.custom_upstreams!=dns_cfg.custom_upstreams || a.nameserver_policy!=dns_cfg.nameserver_policy || a.fallback_upstreams!=dns_cfg.fallback_upstreams || a.hosts!=dns_cfg.hosts {self.cache.lock().unwrap().clear();}
- }
-        self.policy.send_replace(Arc::new(DnsPolicy { config: dns_cfg, rules }));
+        {
+            let old = self.policy.borrow();
+            let a = &old.config;
+            if a.custom_upstreams != dns_cfg.custom_upstreams
+                || a.nameserver_policy != dns_cfg.nameserver_policy
+                || a.fallback_upstreams != dns_cfg.fallback_upstreams
+                || a.hosts != dns_cfg.hosts
+            {
+                self.cache.lock().unwrap().clear();
+            }
+        }
+        self.policy.send_replace(Arc::new(DnsPolicy {
+            config: dns_cfg,
+            rules,
+        }));
     }
 
     pub fn flush_cache(&self) -> (usize, usize) {
@@ -261,7 +283,10 @@ impl DnsServerState {
             .fake_ip_filter
             .iter()
             .any(|pat| match_wildcard(pat, &domain));
-        let allow_fake = if dns_cfg.fake_ip_filter_mode.eq_ignore_ascii_case("whitelist") {
+        let allow_fake = if dns_cfg
+            .fake_ip_filter_mode
+            .eq_ignore_ascii_case("whitelist")
+        {
             filter_matched
         } else {
             !filter_matched
@@ -292,17 +317,16 @@ impl DnsServerState {
 
         // A real address held by a client bypasses the Fake-IP redirect. Limit
         // its lifetime before a change, including on hits in the router cache.
-        let client_limit = if eligible && matches!(qtype, 1 | 28 | 64 | 65)
-            && !is_private_domain(&domain)
-        {
-            if paused_proxy || rules.mode == RunMode::Direct {
-                DIRECT_MODE_TTL
+        let client_limit =
+            if eligible && matches!(qtype, 1 | 28 | 64 | 65) && !is_private_domain(&domain) {
+                if paused_proxy || rules.mode == RunMode::Direct {
+                    DIRECT_MODE_TTL
+                } else {
+                    DIRECT_RULE_TTL
+                }
             } else {
-                DIRECT_RULE_TTL
-            }
-        } else {
-            u32::MAX
-        };
+                u32::MAX
+            };
         self.hits_direct.fetch_add(1, Ordering::Relaxed);
 
         // 3. Check in-memory LRU DNS cache (capped at 512 entries to save RAM)
@@ -334,15 +358,23 @@ impl DnsServerState {
 
         let resp = if let Some(u) = policy_upstream {
             self.forward_spec(&u, req).await
-        } else if let Some(u) = dns_cfg.custom_upstreams.first() {
-            match self.forward_spec(u, req).await {
-                Ok(r) => Ok(r),
-                Err(_) => self.forward_udp_tcp(self.upstream_dns, req).await,
-            }
         } else {
-            self.forward_udp_tcp(self.upstream_dns, req).await
+            let mut reply = None;
+            for u in dns_cfg
+                .custom_upstreams
+                .iter()
+                .chain(&dns_cfg.fallback_upstreams)
+            {
+                if let Ok(r) = self.forward_spec(u, req).await {
+                    reply = Some(r);
+                    break;
+                }
+            }
+            match reply {
+                Some(r) => Ok(r),
+                None => self.forward_udp_tcp(self.upstream_dns, req).await,
+            }
         };
-
         match resp {
             Ok(ans) => {
                 // Keep original TTLs internally. The shortened client TTL must
@@ -391,7 +423,9 @@ impl DnsServerState {
             .strip_prefix("udp://")
             .or_else(|| s.strip_prefix("tcp://"))
             .unwrap_or(s);
-        let sa: SocketAddr = if addr_str.contains(':') {
+        let sa: SocketAddr = if let Ok(ip) = addr_str.parse::<IpAddr>() {
+            SocketAddr::new(ip, 53)
+        } else if addr_str.contains(':') {
             addr_str
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad dns addr"))?
@@ -403,7 +437,9 @@ impl DnsServerState {
                 53,
             )
         };
-        if s.starts_with("tcp://"){return forward_tcp_dns(sa,req).await}
+        if s.starts_with("tcp://") {
+            return forward_tcp_dns(sa, req).await;
+        }
         self.forward_udp_tcp(sa, req).await
     }
 
@@ -416,14 +452,7 @@ impl DnsServerState {
         let port = u.port().unwrap_or(443);
         let path = u.path();
         let (tcp, _) = dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
-        let mut tls = wrap_tls(
-            Box::new(tcp),
-            host,
-            &["http/1.1".to_string()],
-            None,
-            false,
-        )
-        .await?;
+        let mut tls = wrap_tls(Box::new(tcp), host, &["http/1.1".to_string()], None, false).await?;
         let http_req = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             req.len()
@@ -442,7 +471,7 @@ impl DnsServerState {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad doh resp"))?;
         let hdr = std::str::from_utf8(&buf[..pos]).unwrap_or("");
         if !hdr.starts_with("HTTP/1.1 200") && !hdr.starts_with("HTTP/1.0 200") {
-            return Err(io::Error::new(io::ErrorKind::Other, "doh non-200"));
+            return Err(io::Error::other("doh non-200"));
         }
         Ok(buf[pos + 4..].to_vec())
     }
@@ -482,15 +511,24 @@ async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> 
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp read timeout"))??;
     let len = u16::from_be_bytes(len_b) as usize;
-    if len < 12 || len > 16384 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dns tcp len"));
+    if !(12..=16384).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad dns tcp len",
+        ));
     }
     let mut ans = vec![0u8; len];
     s.read_exact(&mut ans).await?;
     Ok(ans)
 }
 
-pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsServerState>, mut udp_probe: crate::health::Inbox, tcp_probe: crate::health::Inbox) -> io::Result<()> {
+pub async fn run_dns_servers(
+    udp: UdpSocket,
+    tcp: TcpListener,
+    state: Arc<DnsServerState>,
+    mut udp_probe: crate::health::Inbox,
+    tcp_probe: crate::health::Inbox,
+) -> io::Result<()> {
     let udp = Arc::new(udp);
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
 
@@ -498,8 +536,10 @@ pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsSer
     let udp_sem = sem.clone();
     let udp_sock = udp.clone();
     let serve_udp = async move {
+        let mut workers = tokio::task::JoinSet::new();
         let mut buf = [0u8; 4096];
         loop {
+            while workers.try_join_next().is_some() {}
             let received = tokio::select! {
                 Some(ack) = udp_probe.recv() => { let _ = ack.send(()); continue; },
                 result = udp_sock.recv_from(&mut buf) => result,
@@ -512,12 +552,14 @@ pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsSer
                     let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
                         continue;
                     };
-                    crate::tls::spawn(async move {
-                        let _p = permit;
-                        if let Some(resp) = st.handle_query(&pkt).await {
-                            let _ = sock.send_to(&resp, peer).await;
-                        }
-                    });
+                    workers.spawn(
+                        crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
+                            let _p = permit;
+                            if let Some(resp) = st.handle_query(&pkt).await {
+                                let _ = sock.send_to(&resp, peer).await;
+                            }
+                        }),
+                    );
                 }
                 Err(e) => return Err(e),
             }
@@ -529,8 +571,15 @@ pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsSer
     }
 }
 
-async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio::sync::Semaphore>, mut probe: crate::health::Inbox) -> io::Result<()> {
+async fn serve_tcp(
+    tcp: TcpListener,
+    state: Arc<DnsServerState>,
+    sem: Arc<tokio::sync::Semaphore>,
+    mut probe: crate::health::Inbox,
+) -> io::Result<()> {
+    let mut workers = tokio::task::JoinSet::new();
     loop {
+        while workers.try_join_next().is_some() {}
         let (mut stream, _) = tokio::select! {
             Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
             result = tcp.accept() => result?,
@@ -539,25 +588,30 @@ async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio:
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             continue;
         };
-        crate::tls::spawn(async move {
-            let _p = permit;
-            let mut len_b = [0u8; 2];
-            if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                let len = u16::from_be_bytes(len_b) as usize;
-                if (12..=8192).contains(&len) {
-                    let mut pkt = vec![0u8; len];
-                    if stream.read_exact(&mut pkt).await.is_ok() {
-                        if let Some(resp) = st.handle_query(&pkt).await {
-                            let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
-                            let _ = stream.write_all(&resp).await;
+        workers.spawn(
+            crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
+                let _p = permit;
+                let mut len_b = [0u8; 2];
+                if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    let len = u16::from_be_bytes(len_b) as usize;
+                    if (12..=8192).contains(&len) {
+                        let mut pkt = vec![0u8; len];
+                        if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut pkt))
+                            .await
+                            .is_ok_and(|v| v.is_ok())
+                        {
+                            if let Some(resp) = st.handle_query(&pkt).await {
+                                let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                                let _ = stream.write_all(&resp).await;
+                            }
                         }
                     }
                 }
-            }
-        });
+            }),
+        );
     }
 }
 
@@ -567,8 +621,8 @@ fn adjust_reply_ttls(packet: &mut [u8], age: u32, limit: u32) -> Option<u32> {
     let read16 = |p: &[u8], i| Some(u16::from_be_bytes(p.get(i..i + 2)?.try_into().ok()?));
     let questions = read16(packet, 4)?;
     let answers = read16(packet, 6)?;
-    let records = usize::from(answers) + usize::from(read16(packet, 8)?)
-        + usize::from(read16(packet, 10)?);
+    let records =
+        usize::from(answers) + usize::from(read16(packet, 8)?) + usize::from(read16(packet, 10)?);
     let mut lifetime = None;
     let mut pos = 12;
     for _ in 0..questions {
@@ -590,7 +644,11 @@ fn adjust_reply_ttls(packet: &mut [u8], age: u32, limit: u32) -> Option<u32> {
         }
         pos = end;
     }
-    Some(if answers == 0 { 0 } else { lifetime.unwrap_or(0) })
+    Some(if answers == 0 {
+        0
+    } else {
+        lifetime.unwrap_or(0)
+    })
 }
 
 fn parse_qname(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
@@ -667,14 +725,20 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pause_uses_real_dns_and_preserves_previous_mappings() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.mode = RunMode::Global;
-        cfg.enabled = true;
+        let mut cfg = AppConfig {
+            enabled: true,
+            mode: RunMode::Global,
+            ..Default::default()
+        };
         let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
-        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let dns = DnsServerState::new(
+            upstream.local_addr().unwrap(),
+            cfg.dns.clone(),
+            compile(&cfg),
+        );
         let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
         let fake = dns.handle_query(q).await.unwrap();
-        let addr = Ipv4Addr::from(<[u8; 4]>::try_from(&fake[fake.len()-4..]).unwrap());
+        let addr = Ipv4Addr::from(<[u8; 4]>::try_from(&fake[fake.len() - 4..]).unwrap());
         assert_eq!(&addr.octets()[..2], &[198, 18]);
         cfg.enabled = false;
         dns.update(cfg.dns.clone(), compile(&cfg));
@@ -687,10 +751,22 @@ mod tests {
         };
         let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(dns.handle_query(q), answer)
-        }).await.unwrap();
-        assert_eq!(result.unwrap(), build_a_resp(q, Ipv4Addr::new(192, 0, 2, 7), 1));
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap(),
+            build_a_resp(q, Ipv4Addr::new(192, 0, 2, 7), 1)
+        );
         assert_eq!(dns.cache_len(), 0);
-        assert_eq!(dns.fake_pool.lock().unwrap().lookup_and_pin(addr).as_deref(), Some("example.com"));
+        assert_eq!(
+            dns.fake_pool
+                .lock()
+                .unwrap()
+                .lookup_and_pin(addr)
+                .as_deref(),
+            Some("example.com")
+        );
         cfg.enabled = true;
         cfg.mode = RunMode::Direct;
         assert!(!compile(&cfg).should_fake_ip("example.com"));
@@ -701,39 +777,67 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn direct_cold_start_pins_play_across_mode_changes_and_respects_filters() {
-        let mut cfg = AppConfig::default();
-        cfg.mode = RunMode::Direct;
-        cfg.enabled = true;
+        let mut cfg = AppConfig {
+            enabled: true,
+            mode: RunMode::Direct,
+            ..Default::default()
+        };
+        #[cfg(not(feature = "embedded-geosite"))]
+        cfg.rules.extra_proxy.push("play.googleapis.com".into());
         let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
-        let dns = DnsServerState::new("127.0.0.1:1".parse().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let dns = DnsServerState::new(
+            "127.0.0.1:1".parse().unwrap(),
+            cfg.dns.clone(),
+            compile(&cfg),
+        );
         let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04play\x0agoogleapis\x03com\x00\x00\x01\x00\x01";
         let fake = dns.handle_query(q).await.unwrap();
-        assert_eq!(&fake[fake.len()-4..fake.len()-2], &[198, 18]);
-        for mode in [RunMode::Rule, RunMode::Global, RunMode::Direct, RunMode::Rule, RunMode::Direct] {
+        assert_eq!(&fake[fake.len() - 4..fake.len() - 2], &[198, 18]);
+        for mode in [
+            RunMode::Rule,
+            RunMode::Global,
+            RunMode::Direct,
+            RunMode::Rule,
+            RunMode::Direct,
+        ] {
             cfg.mode = mode;
             dns.update(cfg.dns.clone(), compile(&cfg));
             assert_eq!(dns.handle_query(q).await.unwrap(), fake);
             for qt in [28, 64, 65] {
                 let mut query = *q;
-                query[q.len()-3] = qt;
-                assert_eq!(dns.handle_query(&query).await.unwrap(), build_empty_resp(&query, 0));
+                query[q.len() - 3] = qt;
+                assert_eq!(
+                    dns.handle_query(&query).await.unwrap(),
+                    build_empty_resp(&query, 0)
+                );
             }
         }
         let real = Ipv4Addr::new(192, 0, 2, 1);
-        dns.cache.lock().unwrap().insert(("play.googleapis.com".into(), 1), CachedDns {
-            raw_answer: build_a_resp(q, real, 300),
-            stored_at: Instant::now(),
-            lifetime: Duration::from_secs(60),
-        });
+        dns.cache.lock().unwrap().insert(
+            ("play.googleapis.com".into(), 1),
+            CachedDns {
+                raw_answer: build_a_resp(q, real, 300),
+                stored_at: Instant::now(),
+                lifetime: Duration::from_secs(60),
+            },
+        );
         cfg.dns.fake_ip_filter.push("play.googleapis.com".into());
         dns.update(cfg.dns.clone(), compile(&cfg));
-        assert_eq!(&dns.handle_query(q).await.unwrap()[q.len()+12..], &real.octets());
+        assert_eq!(
+            &dns.handle_query(q).await.unwrap()[q.len() + 12..],
+            &real.octets()
+        );
         cfg.dns.fake_ip_filter_mode = "whitelist".into();
         dns.update(cfg.dns.clone(), compile(&cfg));
         assert_eq!(dns.handle_query(q).await.unwrap(), fake);
-        cfg.dns.hosts.insert("play.googleapis.com".into(), real.to_string());
+        cfg.dns
+            .hosts
+            .insert("play.googleapis.com".into(), real.to_string());
         dns.update(cfg.dns.clone(), compile(&cfg));
-        assert_eq!(dns.handle_query(q).await.unwrap(), build_a_resp(q, real, 60));
+        assert_eq!(
+            dns.handle_query(q).await.unwrap(),
+            build_a_resp(q, real, 60)
+        );
         assert_eq!(dns.fake_pool.lock().unwrap().len(), 1);
     }
 
@@ -741,8 +845,14 @@ mod tests {
     async fn resume_does_not_wait_for_a_stalled_play_lookup() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = AppConfig::default();
+        #[cfg(not(feature = "embedded-geosite"))]
+        cfg.rules.extra_proxy.push("play.googleapis.com".into());
         let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
-        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let dns = DnsServerState::new(
+            upstream.local_addr().unwrap(),
+            cfg.dns.clone(),
+            compile(&cfg),
+        );
         let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04play\x0agoogleapis\x03com\x00\x00\x01\x00\x01";
         let resume_without_reply = async {
             let mut buf = [0; 512];
@@ -753,7 +863,9 @@ mod tests {
         };
         let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(dns.handle_query(q), resume_without_reply)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let answer = result.unwrap();
         assert_eq!(&answer[answer.len() - 4..answer.len() - 2], &[198, 18]);
         assert_eq!(dns.cache_len(), 0);
@@ -781,20 +893,31 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn real_cache_hit_respects_mode_then_yields_to_fake_ip() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.enabled = true;
+        let mut cfg = AppConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
-        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let dns = DnsServerState::new(
+            upstream.local_addr().unwrap(),
+            cfg.dns.clone(),
+            compile(&cfg),
+        );
         let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0dunlisted-demo\x07example\x03org\x00\x00\x01\x00\x01";
         let ip = Ipv4Addr::new(192, 0, 2, 7);
         let serve_once = async {
             let mut buf = [0; 512];
             let (_, peer) = upstream.recv_from(&mut buf).await.unwrap();
-            upstream.send_to(&build_a_resp(q, ip, 300), peer).await.unwrap();
+            upstream
+                .send_to(&build_a_resp(q, ip, 300), peer)
+                .await
+                .unwrap();
         };
         let (answer, _) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(dns.handle_query(q), serve_once)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(answer.unwrap(), build_a_resp(q, ip, 5));
         assert_eq!(dns.cache_len(), 1);
 
@@ -816,7 +939,11 @@ mod tests {
     fn client_cap_never_extends_upstream_lifetime() {
         let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x1c\x00\x01";
         for (ttl, age, cap, expected) in [
-            (300, 0, 5, 5), (3, 2, 5, 1), (7, 8, 5, 0), (0, 0, 1, 0), (300, 3, u32::MAX, 297),
+            (300, 0, 5, 5),
+            (3, 2, 5, 1),
+            (7, 8, 5, 0),
+            (0, 0, 1, 0),
+            (300, 3, u32::MAX, 297),
         ] {
             let ip = "2001:db8::1".parse().unwrap();
             let mut packet = build_aaaa_resp(q, ip, ttl);

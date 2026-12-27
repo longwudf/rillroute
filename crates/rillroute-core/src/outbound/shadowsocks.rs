@@ -59,8 +59,8 @@ impl CipherKind {
 }
 
 enum AeadBox {
-    Aes128(Aes128Gcm),
-    Aes256(Aes256Gcm),
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
     ChaCha(ChaCha20Poly1305),
 }
 
@@ -68,10 +68,10 @@ impl AeadBox {
     fn new(kind: CipherKind, key: &[u8]) -> Self {
         match kind {
             CipherKind::Aes128Gcm | CipherKind::Ss2022Aes128Gcm => {
-                Self::Aes128(Aes128Gcm::new_from_slice(key).unwrap())
+                Self::Aes128(Box::new(Aes128Gcm::new_from_slice(key).unwrap()))
             }
             CipherKind::Aes256Gcm | CipherKind::Ss2022Aes256Gcm => {
-                Self::Aes256(Aes256Gcm::new_from_slice(key).unwrap())
+                Self::Aes256(Box::new(Aes256Gcm::new_from_slice(key).unwrap()))
             }
             CipherKind::ChaCha20Poly1305 | CipherKind::Ss2022ChaCha20Poly1305 => {
                 Self::ChaCha(ChaCha20Poly1305::new_from_slice(key).unwrap())
@@ -153,10 +153,7 @@ impl ShadowsocksOutbound {
                 .decode(pass.trim())
                 .map_err(|_| "SS-2022 密钥必须是有效 Base64".to_string())?;
             if decoded.len() != cipher.key_len() {
-                return Err(format!(
-                    "SS-2022 密钥长度应为 {} 字节",
-                    cipher.key_len()
-                ));
+                return Err(format!("SS-2022 密钥长度应为 {} 字节", cipher.key_len()));
             }
             decoded
         } else {
@@ -180,7 +177,10 @@ impl Outbound for ShadowsocksOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let mut stream = self.ctx.dial_server(&self.node.server, self.node.port).await?;
+            let mut stream = self
+                .ctx
+                .dial_server(&self.node.server, self.node.port)
+                .await?;
             match self.node.plugin.as_deref() {
                 Some("obfs") => {
                     let host = self
@@ -212,7 +212,8 @@ impl Outbound for ShadowsocksOutbound {
                         .as_deref()
                         .unwrap_or(&self.node.server);
                     let path = self.node.plugin_path.as_deref().unwrap_or("/");
-                    stream = Box::new(WsStream::connect(stream, host, path, &self.node.headers).await?);
+                    stream =
+                        Box::new(WsStream::connect(stream, host, path, &self.node.headers).await?);
                 }
                 _ => {}
             }

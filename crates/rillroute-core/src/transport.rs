@@ -140,7 +140,10 @@ impl WsStream {
                 hdr_len = 10;
             }
             if len > 4 * 1024 * 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "WS frame too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WS frame too large",
+                ));
             }
             let mask_offset = hdr_len;
             if masked {
@@ -167,7 +170,7 @@ impl WsStream {
                 }
             }
             match opcode {
-                0x0 | 0x1 | 0x2 => self.pending_plain.extend_from_slice(&payload),
+                0x0..=0x2 => self.pending_plain.extend_from_slice(&payload),
                 0x8 => {
                     self.eof = true;
                     return Ok(());
@@ -301,7 +304,7 @@ impl H2Stream {
         let (mut send_req, conn) = builder
             .handshake::<_, Bytes>(stream)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2 handshake: {e}")))?;
+            .map_err(|e| io::Error::other(format!("h2 handshake: {e}")))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -326,10 +329,10 @@ impl H2Stream {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h2 req: {e}")))?;
         let (resp_fut, send) = send_req
             .send_request(req, false)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2 send: {e}")))?;
+            .map_err(|e| io::Error::other(format!("h2 send: {e}")))?;
         let resp = resp_fut
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2 resp: {e}")))?;
+            .map_err(|e| io::Error::other(format!("h2 resp: {e}")))?;
         if !resp.status().is_success() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
@@ -406,7 +409,7 @@ impl AsyncRead for H2Stream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())))
+                    return Poll::Ready(Err(io::Error::other(e.to_string())))
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
                     let _ = self.recv.flow_control().release_capacity(chunk.len());
@@ -455,14 +458,12 @@ impl AsyncWrite for H2Stream {
                     "h2 send closed",
                 )))
             }
-            Poll::Ready(Some(Err(e))) => {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())))
-            }
+            Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
             Poll::Ready(Some(Ok(_cap))) => {}
         }
         self.send
             .send_data(payload, false)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -495,7 +496,14 @@ pub async fn apply_transport(
                 _ => {}
             }
         }
-        stream = wrap_tls(stream, node.sni_or_server(), &alpn, pinned_sha256, skip_verify).await?;
+        stream = wrap_tls(
+            stream,
+            node.sni_or_server(),
+            &alpn,
+            pinned_sha256,
+            skip_verify,
+        )
+        .await?;
     }
 
     match net {

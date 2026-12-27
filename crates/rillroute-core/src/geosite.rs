@@ -260,9 +260,11 @@ pub fn catalog() -> &'static GeoCatalog {
     })
 }
 
-#[cfg(not(feature="embedded-geosite"))]
-fn embedded_mrs_bytes(_: &str) -> Option<&'static [u8]> { None }
-#[cfg(feature="embedded-geosite")]
+#[cfg(not(feature = "embedded-geosite"))]
+fn embedded_mrs_bytes(_: &str) -> Option<&'static [u8]> {
+    None
+}
+#[cfg(feature = "embedded-geosite")]
 fn embedded_mrs_bytes(name: &str) -> Option<&'static [u8]> {
     match name {
         "cn" => Some(include_bytes!("../geosite/cn.mrs")),
@@ -531,7 +533,7 @@ pub fn match_geoip(code: &str, ip: IpAddr) -> bool {
     }
 }
 
-#[cfg(all(test,feature="embedded-geosite"))]
+#[cfg(all(test, feature = "embedded-geosite"))]
 mod tests {
     use super::*;
 
