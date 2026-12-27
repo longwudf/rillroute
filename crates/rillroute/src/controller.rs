@@ -217,7 +217,11 @@ async fn dispatch(
             let pm = h.proxies();
             let mut map = json!({});
             for (name, out) in &pm.outbounds {
-                map[name] = json!({"name":name,"type":out.kind(),"udp":false,"history":[]});
+                #[cfg(feature = "udp")]
+                let udp = out.supports_udp();
+                #[cfg(not(feature = "udp"))]
+                let udp = false;
+                map[name] = json!({"name":name,"type":out.kind(),"udp":udp,"history":[]});
             }
             for g in pm.snapshots() {
                 let kind = match g.kind {

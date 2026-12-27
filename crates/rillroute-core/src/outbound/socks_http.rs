@@ -67,6 +67,16 @@ impl RejectOutbound {
 }
 
 impl Outbound for RejectOutbound {
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, _: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async move {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                self.name().to_owned(),
+            ))
+        })
+    }
+
     fn name(&self) -> &str {
         if self.drop_silent {
             "REJECT-DROP"
@@ -106,100 +116,133 @@ impl Outbound for Socks5Outbound {
         "socks5"
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        Box::pin(async move { Ok(self.request(1, target).await?.0) })
+    }
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.node.udp && self.ctx.has_udp_path()
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
         Box::pin(async move {
-            let mut stream = self
-                .ctx
-                .dial_server(&self.node.server, self.node.port)
+            self.ctx.check_udp(&self.node)?;
+            let (stream, mut bound) = self
+                .request(3, &TargetAddr::Ip("0.0.0.0:0".parse().unwrap()))
                 .await?;
-            if self.node.tls {
-                stream = wrap_tls(
-                    stream,
-                    self.node.sni_or_server(),
-                    &self.node.alpn,
-                    self.ctx.pinned_sha256.as_deref(),
-                    self.ctx.skip_verify,
-                )
-                .await?;
+            if bound.ip().is_some_and(|a| a.is_unspecified()) {
+                bound = TargetAddr::Domain(self.node.server.clone(), bound.port())
             }
-            let has_auth = self
-                .node
-                .username
-                .as_deref()
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
-            if has_auth {
-                stream.write_all(&[5, 2, 0, 2]).await?;
-            } else {
-                stream.write_all(&[5, 1, 0]).await?;
+            if bound.port() == 0 {
+                return Err(crate::udp::invalid());
             }
-            let mut reply = [0u8; 2];
-            stream.read_exact(&mut reply).await?;
-            if reply[0] != 5 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad socks5 ver"));
-            }
-            if reply[1] == 2 {
-                let u = self.node.username.as_deref().unwrap_or("").as_bytes();
-                let p = self.node.password.as_deref().unwrap_or("").as_bytes();
-                let mut auth = Vec::with_capacity(3 + u.len() + p.len());
-                auth.push(1);
-                auth.push(u.len().min(255) as u8);
-                auth.extend_from_slice(&u[..u.len().min(255)]);
-                auth.push(p.len().min(255) as u8);
-                auth.extend_from_slice(&p[..p.len().min(255)]);
-                stream.write_all(&auth).await?;
-                stream.read_exact(&mut reply).await?;
-                if reply[1] != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "socks5 auth failed",
-                    ));
-                }
-            } else if reply[1] != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "socks5 no acceptable auth",
-                ));
-            }
-            let mut req = vec![5, 1, 0];
-            req.extend_from_slice(&target.to_socks5_bytes());
-            stream.write_all(&req).await?;
-            stream.flush().await?;
-
-            let mut hdr = [0u8; 4];
-            stream.read_exact(&mut hdr).await?;
-            if hdr[0] != 5 || hdr[1] != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("socks5 connect err {}", hdr[1]),
-                ));
-            }
-            match hdr[3] {
-                1 => {
-                    let mut b = [0u8; 6];
-                    stream.read_exact(&mut b).await?;
-                }
-                4 => {
-                    let mut b = [0u8; 18];
-                    stream.read_exact(&mut b).await?;
-                }
-                3 => {
-                    let mut l = [0u8; 1];
-                    stream.read_exact(&mut l).await?;
-                    let mut b = vec![0u8; l[0] as usize + 2];
-                    stream.read_exact(&mut b).await?;
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bad socks5 atyp",
-                    ))
-                }
-            }
-            Ok(stream)
+            let socket = self.ctx.udp_path(&bound).await?;
+            Ok(Box::new(SocksUdp {
+                target: target.clone(),
+                socket,
+                control: tokio::sync::Mutex::new(stream),
+            }) as Box<dyn crate::udp::UdpSession>)
         })
     }
 }
+#[cfg(feature = "udp")]
+struct SocksUdp {
+    target: TargetAddr,
+    socket: Box<dyn crate::udp::UdpSession>,
+    control: tokio::sync::Mutex<BoxStream>,
+}
+#[cfg(feature = "udp")]
+impl crate::udp::UdpSession for SocksUdp {
+    fn send<'a>(&'a self, data: &'a [u8]) -> crate::udp::Io<'a, ()> {
+        Box::pin(async move {
+            self.socket
+                .send(&crate::udp::socks_frame(&self.target, data))
+                .await
+        })
+    }
+    fn recv(&self) -> crate::udp::Io<'_, Vec<u8>> {
+        Box::pin(async move {
+            let mut ctrl = self.control.lock().await;
+            tokio::select! {
+            _=ctrl.read_u8()=>Err(io::Error::new(io::ErrorKind::BrokenPipe,"SOCKS5 关联关闭")),
+            res=self.socket.recv()=>{let packet=res?;let (from,payload)=crate::udp::unpack(&packet)?;
+            if from.port()!=self.target.port()||self.target.ip().is_some_and(|ip|Some(ip)!=from.ip()){return Err(crate::udp::invalid())}
+            Ok(payload.to_vec())}
+            }
+        })
+    }
+}
+impl Socks5Outbound {
+    async fn request(&self, cmd: u8, target: &TargetAddr) -> io::Result<(BoxStream, TargetAddr)> {
+        let mut stream = self
+            .ctx
+            .dial_server(&self.node.server, self.node.port)
+            .await?;
+        if self.node.tls {
+            stream = wrap_tls(
+                stream,
+                self.node.sni_or_server(),
+                &self.node.alpn,
+                self.ctx.pinned_sha256.as_deref(),
+                self.ctx.skip_verify,
+            )
+            .await?;
+        }
+        let has_auth = self
+            .node
+            .username
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if has_auth {
+            stream.write_all(&[5, 2, 0, 2]).await?;
+        } else {
+            stream.write_all(&[5, 1, 0]).await?;
+        }
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await?;
+        if reply[0] != 5 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad socks5 ver"));
+        }
+        if reply[1] == 2 {
+            let u = self.node.username.as_deref().unwrap_or("").as_bytes();
+            let p = self.node.password.as_deref().unwrap_or("").as_bytes();
+            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+            auth.push(1);
+            auth.push(u.len().min(255) as u8);
+            auth.extend_from_slice(&u[..u.len().min(255)]);
+            auth.push(p.len().min(255) as u8);
+            auth.extend_from_slice(&p[..p.len().min(255)]);
+            stream.write_all(&auth).await?;
+            stream.read_exact(&mut reply).await?;
+            if reply[1] != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "socks5 auth failed",
+                ));
+            }
+        } else if reply[1] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socks5 no acceptable auth",
+            ));
+        }
+        let mut req = vec![5, cmd, 0];
+        req.extend_from_slice(&target.to_socks5_bytes());
+        stream.write_all(&req).await?;
+        stream.flush().await?;
 
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != 5 || hdr[1] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("socks5 connect err {}", hdr[1]),
+            ));
+        }
+        let bound = super::read_addr(&mut stream, hdr[3]).await?;
+        Ok((stream, bound))
+    }
+}
 pub struct HttpOutbound {
     node: Node,
     ctx: DialContext,

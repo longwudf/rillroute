@@ -176,3 +176,62 @@ pub fn friendly_err(e: &io::Error) -> String {
         s.chars().take(120).collect()
     }
 }
+
+async fn read_addr<R: tokio::io::AsyncRead + Unpin>(r: &mut R, atyp: u8) -> io::Result<TargetAddr> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "地址类型错误");
+    Ok(match atyp {
+        1 => {
+            let mut v = [0; 4];
+            r.read_exact(&mut v).await?;
+            TargetAddr::Ip(SocketAddr::new(v.into(), r.read_u16().await?))
+        }
+        4 => {
+            let mut v = [0; 16];
+            r.read_exact(&mut v).await?;
+            TargetAddr::Ip(SocketAddr::new(v.into(), r.read_u16().await?))
+        }
+        3 => {
+            let mut v = vec![0; r.read_u8().await? as usize];
+            r.read_exact(&mut v).await?;
+            TargetAddr::Domain(
+                String::from_utf8(v).map_err(|_| invalid())?,
+                r.read_u16().await?,
+            )
+        }
+        _ => return Err(invalid()),
+    })
+}
+#[cfg(feature = "udp")]
+impl DialContext {
+    pub fn has_udp_path(&self) -> bool {
+        self.relay.as_ref().is_none_or(|r| r.supports_udp())
+    }
+    pub fn check_udp(&self, node: &Node) -> io::Result<()> {
+        if !node.udp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "节点 udp 未启用",
+            ));
+        }
+        if !self.has_udp_path() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "dialer-proxy 缺少 UDP 支持",
+            ));
+        }
+        Ok(())
+    }
+    async fn udp_path(&self, target: &TargetAddr) -> io::Result<Box<dyn crate::udp::UdpSession>> {
+        if let Some(relay) = &self.relay {
+            return relay.dial_udp(target).await;
+        }
+        let a = crate::udp::resolve(target, self.upstream_dns).await?;
+        if !crate::netutil::is_public_ip(a.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "非公网 UDP 中继",
+            ));
+        }
+        Ok(Box::new(crate::udp::socket(a).await?))
+    }
+}
