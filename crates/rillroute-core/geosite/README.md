@@ -1,0 +1,30 @@
+# 内置域名规则快照（GeoSite MRS）
+
+本目录包含编译期嵌入 RillRoute 二进制的精简 `.mrs` 域名规则快照及校验清单 [lock.json](lock.json)。
+
+## 上游来源与致谢
+
+- 规则数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/tree/8b7549438a0fcd7d7c925b1d7fc0351402774eb6)（快照时间 `2026-12-24 10:59:54 UTC`），其原始路径、条目数与 SHA-256 校验值记录在 [lock.json](lock.json) 中。
+- 上游域名数据汇总自 [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)、[dnsmasq-china-list](https://github.com/felixonmars/dnsmasq-china-list) 等开源社区项目，具体许可请遵循对应上游仓库声明。
+
+## 文件映射
+
+| 本地文件 | 上游路径 | 用途 |
+| --- | --- | --- |
+| `cn.mrs` | `geo/geosite/cn.mrs` | 国内直连 |
+| `private.mrs` | `geo/geosite/private.mrs` | 本地与保留域名 |
+| `proxy.mrs` | `geo-lite/geosite/proxy.mrs` | 精简代理列表 |
+| `ai.mrs` | `geo/geosite/category-ai-!cn.mrs` | AI 服务 |
+| `copilot.mrs` | `geo/geosite/github-copilot.mrs` | GitHub Copilot |
+| `gemini.mrs` | `geo/geosite/google-gemini.mrs` | Google Gemini |
+| `google.mrs` | `geo/geosite/google.mrs` | Google 服务 |
+| `media.mrs` | `geo/geosite/category-entertainment.mrs` | 影音娱乐 |
+| `youtube.mrs` | `geo/geosite/youtube.mrs` | YouTube |
+| `games.mrs` | `geo/geosite/category-games-!cn.mrs` | 游戏平台 |
+| `dev.mrs` | `geo/geosite/category-dev.mrs` | 开发工具 |
+| `social.mrs` | `geo/geosite/category-social-media-!cn.mrs` | 社交媒体 |
+| `chat.mrs` | `geo/geosite/category-communication.mrs` | 即时通讯 |
+
+## 加载说明
+
+运行时仅在命中对应分流预设或应用分流策略时按需懒加载解码所需 `.mrs` 集合，未启用的规则集不占用额外内存。

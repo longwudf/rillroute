@@ -1,0 +1,24 @@
+[package]
+name = "rillroute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ultra-light, zero-GC Rust proxy and routing engine"
+
+[features]
+default = ["yaml","dns","redirect","quic","embedded-geosite","controller"]
+controller = ["dep:serde_json","dep:subtle","dep:percent-encoding"]
+yaml = ["rillroute-core/yaml"]
+dns = ["rillroute-core/dns"]
+redirect = ["rillroute-core/redirect"]
+quic = ["rillroute-core/quic"]
+embedded-geosite = ["rillroute-core/embedded-geosite"]
+
+[dependencies]
+rillroute-core = { path = "../rillroute-core", version = "0.1.0", default-features = false }
+tokio = {version = "1", features = ["rt","net","io-util","macros","signal","time","sync"]}
+serde_json = {version="1", optional=true}
+subtle = {version="2", optional=true}
+percent-encoding = {version="2", optional=true}
