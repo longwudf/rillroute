@@ -149,6 +149,28 @@ impl Outbound for VmessOutbound {
         "vmess"
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        self.connect(target, 1)
+    }
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.node.udp
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async move {
+            if !self.node.udp {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "节点 udp 未启用",
+                ));
+            }
+            let stream = self.connect(target, 2).await?;
+            Ok(super::framed(stream, super::Framing::Vmess))
+        })
+    }
+}
+impl VmessOutbound {
+    fn connect<'a>(&'a self, target: &'a TargetAddr, command: u8) -> DialFuture<'a> {
         Box::pin(async move {
             let base = self
                 .ctx
@@ -180,7 +202,7 @@ impl Outbound for VmessOutbound {
                 hdr.push(0x01); // option: standard chunk stream
                 hdr.push((pad_len << 4) | self.sec.code());
                 hdr.push(0); // reserved
-                hdr.push(1); // cmd = TCP
+                hdr.push(command);
                 hdr.extend_from_slice(&target.port().to_be_bytes());
                 match target {
                     TargetAddr::Ip(SocketAddr::V4(v4)) => {
@@ -288,6 +310,7 @@ impl Outbound for VmessOutbound {
 
             Ok(Box::new(VmessAeadStream {
                 inner: stream,
+                packet: command == 2,
                 sec: self.sec,
                 req_key,
                 req_iv,
@@ -306,6 +329,7 @@ impl Outbound for VmessOutbound {
 }
 
 struct VmessAeadStream {
+    packet: bool,
     inner: BoxStream,
     sec: SecMode,
     req_key: [u8; 16],
@@ -412,6 +436,21 @@ impl VmessAeadStream {
             }
             self.read_raw.advance(2);
             let ct = self.read_raw.split_to(chunk_len);
+            if self.packet {
+                if self.dec_count == u16::MAX {
+                    return Err(io::Error::other("VMess UDP session exhausted"));
+                }
+                let tag = if matches!(self.sec, SecMode::None) {
+                    0
+                } else {
+                    16
+                };
+                if ct.len() <= tag {
+                    return Err(io::Error::other("VMess UDP session closed"));
+                }
+                self.read_plain
+                    .extend_from_slice(&((ct.len() - tag) as u16).to_be_bytes());
+            }
             let count = self.dec_count;
             self.dec_count = self.dec_count.wrapping_add(1);
             match self.sec {
@@ -508,7 +547,14 @@ impl AsyncWrite for VmessAeadStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk = &buf[..buf.len().min(16000)];
+        if self.packet && self.enc_count == u16::MAX {
+            return Poll::Ready(Err(io::Error::other("VMess UDP session exhausted")));
+        }
+        let chunk = if self.packet {
+            buf
+        } else {
+            &buf[..buf.len().min(16000)]
+        };
         let sealed = self.seal_chunk(chunk);
         self.write_pending.extend_from_slice(&sealed);
         while !self.write_pending.is_empty() {
@@ -548,5 +594,105 @@ impl AsyncWrite for VmessAeadStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(all(test, feature = "udp"))]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+    #[tokio::test]
+    async fn datagram_boundary_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = "127.0.0.1:1".parse().unwrap();
+        let ctx = DialContext {
+            family: String::new(),
+            upstream_dns: dns,
+            relay: Some(std::sync::Arc::new(
+                crate::outbound::socks_http::DirectOutbound::new(dns),
+            )),
+            skip_verify: false,
+            pinned_sha256: None,
+        };
+        let node = Node {
+            kind: "vmess".into(),
+            server: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            uuid: Some("99999999-0000-4000-8000-000000000001".into()),
+            udp: true,
+            ..Default::default()
+        };
+        let ob = VmessOutbound::new(node, ctx).unwrap();
+        let key = ob.cmd_key;
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut prefix = [0; 42];
+            s.read_exact(&mut prefix).await.unwrap();
+            let id = &prefix[..16];
+            let nonce = &prefix[34..];
+            let decode = |k: &[u8], iv: &[u8], msg: &[u8]| {
+                let iv = kdf12(&key, &[iv, id, nonce]);
+                let key = kdf16(&key, &[k, id, nonce]);
+                Aes128Gcm::new_from_slice(&key)
+                    .unwrap()
+                    .decrypt((&iv).into(), Payload { msg, aad: id })
+                    .unwrap()
+            };
+            let n = decode(
+                KDF_SALT_HEADER_LEN_KEY,
+                KDF_SALT_HEADER_LEN_IV,
+                &prefix[16..34],
+            );
+            let mut raw = vec![0; 16 + u16::from_be_bytes(n.try_into().unwrap()) as usize];
+            s.read_exact(&mut raw).await.unwrap();
+            let hdr = decode(KDF_SALT_HEADER_KEY, KDF_SALT_HEADER_IV, &raw);
+            assert_eq!(hdr[37], 2);
+            let (iv, k) = (&hdr[1..17], &hdr[17..33]);
+            let rk = sha256_16(k);
+            let ri = sha256_16(iv);
+            let encode = |label: &[u8], iv: &[u8], plain: &[u8]| {
+                Aes128Gcm::new_from_slice(&kdf16(&rk, &[label]))
+                    .unwrap()
+                    .encrypt((&kdf12(&ri, &[iv])).into(), plain)
+                    .unwrap()
+            };
+            let mut response = encode(KDF_SALT_RESP_LEN_KEY, KDF_SALT_RESP_LEN_IV, &[0, 4]);
+            response.extend(encode(
+                KDF_SALT_RESP_KEY,
+                KDF_SALT_RESP_IV,
+                &[hdr[33], 1, 0, 0],
+            ));
+            for i in 0..2u16 {
+                let mut request = vec![0; s.read_u16().await.unwrap() as usize];
+                s.read_exact(&mut request).await.unwrap();
+                let mut nonce = [0u8; 12];
+                nonce[..2].copy_from_slice(&i.to_be_bytes());
+                nonce[2..].copy_from_slice(&iv[2..12]);
+                let body = Aes128Gcm::new_from_slice(k)
+                    .unwrap()
+                    .decrypt((&nonce).into(), request.as_slice())
+                    .unwrap();
+                assert_eq!(body, [i as u8, 1]);
+                nonce[2..].copy_from_slice(&ri[2..12]);
+                let ct = Aes128Gcm::new_from_slice(&rk)
+                    .unwrap()
+                    .encrypt((&nonce).into(), [i as u8, 2].as_slice())
+                    .unwrap();
+                response.extend((ct.len() as u16).to_be_bytes());
+                response.extend(ct);
+            }
+            s.write_all(&response).await.unwrap();
+        });
+        let session = ob
+            .dial_udp(&TargetAddr::Ip("127.0.0.1:53".parse().unwrap()))
+            .await
+            .unwrap();
+        for i in 0..2 {
+            session.send(&[i, 1]).await.unwrap();
+        }
+        server.await.unwrap();
+        for i in 0..2 {
+            assert_eq!(session.recv().await.unwrap(), [i, 2]);
+        }
     }
 }

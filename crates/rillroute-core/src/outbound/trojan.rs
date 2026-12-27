@@ -34,6 +34,31 @@ impl Outbound for TrojanOutbound {
         "trojan"
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        self.connect(target, 1)
+    }
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.node.udp
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async move {
+            if !self.node.udp {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "节点 udp 未启用",
+                ));
+            }
+            let stream = self.connect(target, 3).await?;
+            Ok(super::framed(
+                stream,
+                super::Framing::Trojan(target.clone()),
+            ))
+        })
+    }
+}
+impl TrojanOutbound {
+    fn connect<'a>(&'a self, target: &'a TargetAddr, command: u8) -> DialFuture<'a> {
         Box::pin(async move {
             let base = self
                 .ctx
@@ -52,7 +77,7 @@ impl Outbound for TrojanOutbound {
             let mut hdr = Vec::with_capacity(56 + 2 + 1 + addr.len() + 2);
             hdr.extend_from_slice(&self.password_hash);
             hdr.extend_from_slice(b"\r\n");
-            hdr.push(0x01); // TCP CONNECT
+            hdr.push(command);
             hdr.extend_from_slice(&addr);
             hdr.extend_from_slice(b"\r\n");
             stream.write_all(&hdr).await?;

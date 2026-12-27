@@ -235,3 +235,68 @@ impl DialContext {
         Ok(Box::new(crate::udp::socket(a).await?))
     }
 }
+
+#[cfg(feature = "udp")]
+enum Framing {
+    Trojan(TargetAddr),
+    Vless,
+    Vmess,
+}
+#[cfg(feature = "udp")]
+struct DatagramStream {
+    read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+    write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    framing: Framing,
+}
+#[cfg(feature = "udp")]
+fn framed(stream: BoxStream, framing: Framing) -> Box<dyn crate::udp::UdpSession> {
+    let (r, w) = tokio::io::split(stream);
+    Box::new(DatagramStream {
+        read: r.into(),
+        write: w.into(),
+        framing,
+    })
+}
+#[cfg(feature = "udp")]
+impl crate::udp::UdpSession for DatagramStream {
+    fn send<'a>(&'a self, data: &'a [u8]) -> crate::udp::Io<'a, ()> {
+        Box::pin(async move {
+            let mut w = self.write.lock().await;
+            let len = u16::try_from(data.len()).map_err(|_| crate::udp::invalid())?;
+            match &self.framing {
+                Framing::Trojan(target) => {
+                    w.write_all(&target.to_socks5_bytes()).await?;
+                    w.write_u16(len).await?;
+                    w.write_all(b"\r\n").await?;
+                }
+                Framing::Vless => w.write_u16(len).await?,
+                Framing::Vmess if data.is_empty() || data.len() > 65519 => {
+                    return Err(crate::udp::invalid())
+                }
+                Framing::Vmess => {}
+            }
+            w.write_all(data).await?;
+            w.flush().await
+        })
+    }
+    fn recv(&self) -> crate::udp::Io<'_, Vec<u8>> {
+        Box::pin(async move {
+            let mut r = self.read.lock().await;
+            if let Framing::Trojan(target) = &self.framing {
+                let typ = r.read_u8().await?;
+                let from = read_addr(&mut *r, typ).await?;
+                if from.port() != target.port() {
+                    return Err(crate::udp::invalid());
+                }
+            }
+            // VMess supplies an internal length prefix after authenticating each chunk.
+            let n = r.read_u16().await?;
+            if matches!(self.framing, Framing::Trojan(_)) && r.read_u16().await? != 0x0d0a {
+                return Err(crate::udp::invalid());
+            }
+            let mut output = vec![0; n as usize];
+            r.read_exact(&mut output).await?;
+            Ok(output)
+        })
+    }
+}

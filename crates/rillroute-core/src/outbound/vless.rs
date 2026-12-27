@@ -36,6 +36,28 @@ impl Outbound for VlessOutbound {
         "vless"
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        self.connect(target, 1)
+    }
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.node.udp
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async move {
+            if !self.node.udp {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "节点 udp 未启用",
+                ));
+            }
+            let stream = self.connect(target, 2).await?;
+            Ok(super::framed(stream, super::Framing::Vless))
+        })
+    }
+}
+impl VlessOutbound {
+    fn connect<'a>(&'a self, target: &'a TargetAddr, command: u8) -> DialFuture<'a> {
         Box::pin(async move {
             let base = self
                 .ctx
@@ -54,7 +76,7 @@ impl Outbound for VlessOutbound {
             hdr.push(0); // version
             hdr.extend_from_slice(&self.uuid_bytes);
             hdr.push(0); // addons len
-            hdr.push(1); // TCP command
+            hdr.push(command);
             hdr.extend_from_slice(&target.port().to_be_bytes());
             match target {
                 TargetAddr::Ip(SocketAddr::V4(v4)) => {
