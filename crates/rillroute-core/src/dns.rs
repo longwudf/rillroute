@@ -320,7 +320,7 @@ impl DnsServerState {
             }
         }
 
-        // 4. Select upstream (nameserver-policy -> custom_upstreams -> ZTEPlus RPKG_UPSTREAM_DNS)
+        // 4. Select upstream (nameserver-policy -> custom_upstreams -> configured upstream)
         let policy_upstream = dns_cfg
             .nameserver_policy
             .iter()
@@ -506,7 +506,7 @@ pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsSer
                     let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
                         continue;
                     };
-                    tokio::spawn(async move {
+                    crate::tls::spawn(async move {
                         let _p = permit;
                         if let Some(resp) = st.handle_query(&pkt).await {
                             let _ = sock.send_to(&resp, peer).await;
@@ -533,7 +533,7 @@ async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio:
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             continue;
         };
-        tokio::spawn(async move {
+        crate::tls::spawn(async move {
             let _p = permit;
             let mut len_b = [0u8; 2];
             if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))

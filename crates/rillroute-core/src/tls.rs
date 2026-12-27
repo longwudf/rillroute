@@ -2,77 +2,30 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc,OnceLock};
 use x509_parser::prelude::*;
-
-static GLOBAL_ROOTS: OnceLock<(Arc<RootCertStore>, bool)> = OnceLock::new();
-
-pub fn init_roots(data_dir: &str) -> bool {
-    let (_, host_loaded) = GLOBAL_ROOTS.get_or_init(|| load_root_store(data_dir));
-    *host_loaded
+tokio::task_local! {pub(crate) static ROOTS: Arc<RootCertStore>;}
+pub fn roots(pem:&[u8])->Result<Arc<RootCertStore>,String>{
+ let mut store=RootCertStore::empty();
+ store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+ if !pem.is_empty(){
+ let mut count=0;
+ for cert in rustls_pemfile::certs(&mut &pem[..]){
+ store.add(cert.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+ count+=1;
+ }
+ if count==0{return Err("CA 文件不含证书".into())}
+ }
+ Ok(Arc::new(store))
 }
-
-pub fn root_store() -> Arc<RootCertStore> {
-    GLOBAL_ROOTS
-        .get_or_init(|| load_root_store(""))
-        .0
-        .clone()
+pub fn root_store()->Arc<RootCertStore>{
+ static DEFAULT:OnceLock<Arc<RootCertStore>>=OnceLock::new();
+ ROOTS.try_with(Arc::clone).unwrap_or_else(|_|DEFAULT.get_or_init(||roots(&[]).unwrap()).clone())
 }
-
-pub fn host_roots_loaded() -> bool {
-    GLOBAL_ROOTS.get().map(|(_, loaded)| *loaded).unwrap_or(false)
+pub(crate) fn spawn<F:std::future::Future+Send+'static>(task:F)->tokio::task::JoinHandle<F::Output> where F::Output:Send+'static{
+ tokio::spawn(ROOTS.scope(root_store(),task))
 }
-
-fn load_root_store(data_dir: &str) -> (Arc<RootCertStore>, bool) {
-    let mut store = RootCertStore::empty();
-    let mut host_loaded = false;
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("SSL_CERT_FILE") {
-        if !p.is_empty() {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    if !data_dir.is_empty() {
-        let p = Path::new(data_dir);
-        if let Some(base) = p.parent().and_then(|x| x.parent()).and_then(|x| x.parent()) {
-            candidates.push(base.join("config").join("ca-certificates.crt"));
-            if let Some(up) = base.parent() {
-                candidates.push(up.join("config").join("ca-certificates.crt"));
-            }
-        }
-    }
-    candidates.push(PathBuf::from("/Plugin/zteplus/config/ca-certificates.crt"));
-    candidates.push(PathBuf::from("/etc/ssl/certs/ca-certificates.crt"));
-
-    for path in candidates {
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() > 0 && meta.len() <= 2 * 1024 * 1024 {
-                if let Ok(file) = fs::File::open(&path) {
-                    let mut reader = BufReader::new(file);
-                    let mut count = 0usize;
-                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
-                        if store.add(cert).is_ok() {
-                            count += 1;
-                        }
-                    }
-                    if count > 0 {
-                        host_loaded = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Always merge webpki-roots as a safe fallback so HTTPS works on fresh stock firmware.
-    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    (Arc::new(store), host_loaded)
-}
-
 pub fn normalize_fingerprint(raw: &str) -> Result<String, String> {
     let clean: String = raw
         .trim()

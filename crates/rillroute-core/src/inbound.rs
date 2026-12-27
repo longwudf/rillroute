@@ -1,7 +1,7 @@
 use crate::config::MixedConfig;
-use crate::geosite::is_telegram_ip;
-use crate::netutil::{get_original_dst, is_public_ip, sniff_client_hello, PrefixedStream, TargetAddr};
-use crate::state::AppState;
+
+use crate::netutil::{PrefixedStream,is_public_ip, TargetAddr};
+use crate::state::State;
 use crate::groups::ProxyManager;
 use crate::rules::RuleEngine;
 use crate::outbound::Outbound;
@@ -14,8 +14,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Transparent IPv4 TCP REDIRECT server (`$RPKG_LAN_IP:17943`).
-pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mut probe: crate::health::Inbox) -> io::Result<()> {
+#[cfg(all(target_os="linux", feature="redirect"))]
+mod redirect {
+use super::*;
+use crate::{geosite::is_telegram_ip,netutil::{get_original_dst,sniff_client_hello}};
+pub async fn run_redirect_server(listener: TcpListener, state: Arc<State>, mut probe: crate::health::Inbox) -> io::Result<()> {
     loop {
         let (stream, peer) = tokio::select! {
             Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
@@ -27,7 +30,7 @@ pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mu
             st.telemetry.failed.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        tokio::spawn(async move {
+        crate::tls::spawn(async move {
             let _permit = permit;
             let _ = handle_redirect_conn(stream, peer, st).await;
         });
@@ -37,7 +40,7 @@ pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mu
 async fn handle_redirect_conn(
     client: TcpStream,
     peer: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let orig = get_original_dst(&client)?;
@@ -48,19 +51,20 @@ async fn redirect_to(
     mut client: TcpStream,
     peer: SocketAddr,
     orig: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
 ) -> io::Result<()> {
     if orig.port() == 0 {
         return Ok(());
     }
-    let client_ip = peer.ip().to_string();
-    let client_mac = state.arp.lookup_mac(&client_ip);
+
+    let client_mac = state.devices.lookup_mac(peer.ip());
 
     // Resolve Fake-IP (198.18.0.0/16) back to original domain
     let mut fake_ip_pin: Option<std::net::Ipv4Addr> = None;
     let mut domain = String::new();
     let mut via_tag = "透明分流";
 
+    #[cfg(feature="dns")]
     if let IpAddr::V4(v4) = orig.ip() {
         let oct = v4.octets();
         if oct[0] == 198 && oct[1] == 18 {
@@ -77,10 +81,12 @@ async fn redirect_to(
     }
 
     // Ensure Fake-IP unpin on drop
+    #[cfg(feature="dns")]
     struct FakeUnpinGuard {
-        state: Arc<AppState>,
+        state: Arc<State>,
         ip: Option<std::net::Ipv4Addr>,
     }
+    #[cfg(feature="dns")]
     impl Drop for FakeUnpinGuard {
         fn drop(&mut self) {
             if let Some(ip) = self.ip {
@@ -88,6 +94,7 @@ async fn redirect_to(
             }
         }
     }
+    #[cfg(feature="dns")]
     let _unpin = FakeUnpinGuard {
         state: state.clone(),
         ip: fake_ip_pin,
@@ -97,7 +104,7 @@ async fn redirect_to(
     let mapped_domain = domain.clone();
 
     // Optional Clash Traffic Sniffing (TLS SNI / HTTP Host)
-    let sniff_cfg = state.config.read().unwrap().sniff.clone();
+    let sniff_cfg = state.current.read().unwrap().config.sniff.clone();
     let (prefix, sniffed_domain) = if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
         sniff_client_hello(&mut client, sniff_cfg.sniff_tls, sniff_cfg.sniff_http).await
     } else {
@@ -116,7 +123,7 @@ async fn redirect_to(
         }
     }
 
-    if !state.rules.read().unwrap().enabled {
+    if !state.current.read().unwrap().rules.enabled {
         if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
             return Ok(());
         }
@@ -137,10 +144,13 @@ async fn redirect_to(
     forward_tcp(PrefixedStream::new(client, prefix), state, route, Protocol::Redirect(via_tag)).await
 }
 
+}
+#[cfg(all(target_os="linux",feature="redirect"))]
+pub use redirect::run_redirect_server;
 /// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
 pub async fn run_mixed_server(
     listen_addr: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
@@ -155,7 +165,7 @@ pub async fn run_mixed_server(
                         continue;
                     }
                 };
-                let mixed_cfg = state.config.read().unwrap().mixed.clone();
+                let mixed_cfg = state.current.read().unwrap().config.mixed.clone();
                 if !mixed_cfg.enabled {
                     continue;
                 }
@@ -168,7 +178,7 @@ pub async fn run_mixed_server(
                     st.telemetry.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                tokio::spawn(async move {
+                crate::tls::spawn(async move {
                     let _permit = permit;
                     let _ = handle_mixed_conn(stream, peer, st, mixed_cfg).await;
                 });
@@ -188,7 +198,7 @@ fn verify_mixed_auth(cfg: &MixedConfig, user: &str, pass: &str) -> bool {
 async fn handle_mixed_conn(
     mut client: TcpStream,
     peer: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
     mixed_cfg: MixedConfig,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
@@ -207,7 +217,7 @@ async fn handle_mixed_conn(
 async fn handle_socks5(
     mut client: TcpStream,
     peer: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
     cfg: MixedConfig,
 ) -> io::Result<()> {
     let mut n_m = [0u8; 1];
@@ -296,7 +306,7 @@ async fn handle_http_proxy(
     mut client: TcpStream,
     first_byte: u8,
     peer: SocketAddr,
-    state: Arc<AppState>,
+    state: Arc<State>,
     cfg: MixedConfig,
 ) -> io::Result<()> {
     let mut raw = vec![first_byte];
@@ -403,12 +413,12 @@ pub struct FlowRoute {
 }
 
 impl FlowRoute {
-    fn mixed(state: &AppState, target: TargetAddr, client: IpAddr) -> Self {
+    fn mixed(state: &State, target: TargetAddr, client: IpAddr) -> Self {
         Self {
             original_ip: target.ip(),
             target,
             client,
-            mac: state.arp.lookup_mac(&client.to_string()),
+            mac: state.devices.lookup_mac(client),
             transparent: false,
         }
     }
@@ -447,6 +457,7 @@ impl FlowRoute {
 }
 
 enum Protocol {
+    #[cfg(all(target_os="linux",feature="redirect"))]
     Redirect(&'static str),
     Socks,
     Connect,
@@ -455,14 +466,15 @@ enum Protocol {
 
 async fn forward_tcp<C>(
     mut client: C,
-    state: Arc<AppState>,
+    state: Arc<State>,
     route: FlowRoute,
     protocol: Protocol,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let via = match protocol {
+    let target=route.target.clone(); let via = match protocol {
+        #[cfg(all(target_os="linux",feature="redirect"))]
         Protocol::Redirect(tag) => tag,
         Protocol::Socks => "SOCKS5 代理",
         Protocol::Connect => "HTTP CONNECT",
@@ -470,24 +482,27 @@ where
     };
     // Resolve and subscribe synchronously on the single-threaded runtime.
     // A change during a slow dial must cancel that dial as well as live relays.
-    let (outbound, chain, rule) = route.resolve(
-        &state.rules.read().unwrap(),
-        &state.proxies.read().unwrap(),
-        &state.config.read().unwrap().mixed,
+    let (outbound,id,up,down,mut close) = {
+ let snap=state.current.read().unwrap(); let (outbound, chain, rule) = route.resolve(
+        &snap.rules,
+        &snap.proxies,
+        &snap.config.mixed,
         None,
     );
-    let target = route.target.clone();
-    state.proxies.read().unwrap().note_use(&chain);
-    let (id, up, down, mut close) = state.telemetry.register_flow(
+
+    snap.proxies.note_use(&chain);
+    let (id, up, down, close) = state.telemetry.register_flow(
         route, chain, outbound.name().to_string(), rule, via.to_string(),
     );
+(outbound,id,up,down,close)};
     let transfer = async {
         let mut remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
             Ok(Ok(s)) => s,
             _ => {
                 state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
                 let error: &[u8] = match protocol {
-                    Protocol::Redirect(_) => return Ok(()),
+                    #[cfg(all(target_os="linux",feature="redirect"))]
+        Protocol::Redirect(_) => return Ok(()),
                     Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
                     _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
                 };
@@ -495,7 +510,8 @@ where
             }
         };
         match protocol {
-            Protocol::Redirect(_) => {}
+            #[cfg(all(target_os="linux",feature="redirect"))]
+        Protocol::Redirect(_) => {}
             Protocol::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
             Protocol::Connect => client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
             Protocol::Http(request) => remote.write_all(&request).await?,
@@ -523,7 +539,7 @@ async fn copy_counted<R, W>(
     r: &mut R,
     w: &mut W,
     flow_counter: Arc<AtomicU64>,
-    state_opt: Option<Arc<AppState>>,
+    state_opt: Option<Arc<State>>,
     is_up: bool,
 ) -> io::Result<()>
 where

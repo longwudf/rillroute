@@ -1,4 +1,5 @@
 pub mod config;
+#[cfg(feature="dns")]
 pub mod dns;
 pub mod geosite;
 pub mod groups;
@@ -8,7 +9,8 @@ pub mod netutil;
 #[cfg(feature="quic")]
 pub mod quic_crypto;
 pub mod rules;
-pub mod state;
+mod state;
+pub mod host;
 pub mod sub;
 pub mod telemetry;
 pub mod tls;

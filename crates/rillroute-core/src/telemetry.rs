@@ -1,4 +1,4 @@
-use crate::netutil::read_process_memory;
+
 use crate::inbound::FlowRoute;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -332,42 +332,7 @@ impl Telemetry {
         self.events.lock().unwrap().clear();
     }
 
-    pub fn memory_bytes(&self) -> (u64, u64) {
-        read_process_memory()
-    }
 }
-
-/// No-op host summary hook on standalone OpenWrt (status is exposed via Web UI & Clash API).
-pub async fn report_host_summary(_summary_text: String, _metrics: Vec<(&str, String)>) {}
-
-/// Read LAN DHCP leases directly from OpenWrt `/tmp/dhcp.leases`.
-pub async fn fetch_host_devices() -> Vec<HostDevice> {
-    let Ok(txt) = std::fs::read_to_string("/tmp/dhcp.leases") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in txt.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // OpenWrt dnsmasq lease format: <expiry> <mac> <ip> <hostname> <client-id>
-        if parts.len() >= 4 {
-            let mac = parts[1].to_ascii_lowercase();
-            let ip = parts[2].to_string();
-            let name = if parts[3] == "*" {
-                String::new()
-            } else {
-                parts[3].to_string()
-            };
-            out.push(HostDevice {
-                ip,
-                mac,
-                name,
-                online: true,
-            });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod timer_tests {
     use super::*;

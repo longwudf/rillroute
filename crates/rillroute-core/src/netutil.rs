@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Mutex;
+
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -191,7 +191,7 @@ pub fn normalize_mac(s: &str) -> Option<String> {
 }
 
 /// Linux IPv4 netfilter REDIRECT original destination (SO_ORIGINAL_DST = 80).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os="linux",feature="redirect"))]
 pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
     use std::os::unix::io::AsRawFd;
     #[repr(C)]
@@ -242,123 +242,6 @@ pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
     Ok(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
-    stream.local_addr()
-}
-
-/// Read current RSS and peak HWM in bytes from /proc/self/status.
-pub fn read_process_memory() -> (u64, u64) {
-    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
-        return (0, 0);
-    };
-    let mut rss = 0u64;
-    let mut hwm = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                rss = kb * 1024;
-            }
-        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                hwm = kb * 1024;
-            }
-        }
-    }
-    (rss, hwm)
-}
-
-pub fn read_mem_total_kib() -> usize {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                return kb;
-            }
-        }
-    }
-    0
-}
-
-pub fn read_load_avg() -> String {
-    let Ok(text) = std::fs::read_to_string("/proc/loadavg") else {
-        return "0.00".to_string();
-    };
-    text.split_whitespace()
-        .next()
-        .unwrap_or("0.00")
-        .to_string()
-}
-
-pub struct ArpCache {
-    bridge: String,
-    inner: Mutex<(Instant, HashMap<String, String>)>,
-}
-
-impl ArpCache {
-    pub fn new(bridge: String) -> Self {
-        Self {
-            bridge,
-            inner: Mutex::new((Instant::now() - Duration::from_secs(60), HashMap::new())),
-        }
-    }
-
-    pub fn lookup_mac(&self, ip: &str) -> Option<String> {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.0.elapsed() > Duration::from_secs(5) {
-            guard.1 = parse_proc_arp(&self.bridge);
-            guard.0 = Instant::now();
-        }
-        guard.1.get(ip).cloned()
-    }
-
-    pub fn snapshot(&self) -> HashMap<String, String> {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.0.elapsed() > Duration::from_secs(5) {
-            guard.1 = parse_proc_arp(&self.bridge);
-            guard.0 = Instant::now();
-        }
-        guard.1.clone()
-    }
-}
-
-fn parse_proc_arp(bridge: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Ok(text) = std::fs::read_to_string("/proc/net/arp") else {
-        return out;
-    };
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        if !bridge.is_empty() && cols[5] != bridge {
-            continue;
-        }
-        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
-            continue;
-        };
-        if !ip.is_private() {
-            continue;
-        }
-        let flags = u32::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap_or(0);
-        if (flags & 0x2) == 0 {
-            continue;
-        }
-        if let Some(mac) = normalize_mac(cols[3]) {
-            out.insert(cols[0].to_string(), mac);
-        }
-    }
-    out
-}
-
-/// Resolve a hostname using our configured upstream DNS (with ZTEPlus cold-start :1054 fallback).
 pub async fn resolve_host_ips(
     host: &str,
     upstream_dns: SocketAddr,
@@ -380,27 +263,6 @@ pub async fn resolve_host_ips(
     if want_v6 {
         if let Ok(ips) = dns_query_simple(upstream_dns, host, 28).await {
             v6s.extend(ips);
-        }
-    }
-
-    // ZTEPlus cold-start fallback: 127.0.0.1:$RPKG_DNS_PORT (default 1054)
-    if v4s.is_empty() && v6s.is_empty() {
-        let fallback_port: u16 = std::env::var("RPKG_DNS_PORT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1054);
-        let fb = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fallback_port);
-        if fb != upstream_dns {
-            if want_v4 {
-                if let Ok(ips) = dns_query_simple(fb, host, 1).await {
-                    v4s.extend(ips);
-                }
-            }
-            if want_v6 {
-                if let Ok(ips) = dns_query_simple(fb, host, 28).await {
-                    v6s.extend(ips);
-                }
-            }
         }
     }
 
