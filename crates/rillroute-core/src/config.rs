@@ -524,6 +524,12 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub udp: bool,
+    #[serde(default)]
+    pub udp_max_sessions: Option<usize>,
+    #[serde(default = "udp_timeout")]
+    pub udp_timeout: u64,
     #[serde(skip)]
     pub cors: Cors,
     #[serde(skip)]
@@ -587,6 +593,9 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            udp: false,
+            udp_timeout: 60,
+            udp_max_sessions: None,
             cors: Cors::default(),
             listeners: Vec::new(),
             controller: None,
@@ -775,4 +784,8 @@ pub enum Listener {
 pub struct Cors {
     pub origins: Vec<String>,
     pub private_network: bool,
+}
+
+fn udp_timeout() -> u64 {
+    60
 }

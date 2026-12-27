@@ -152,6 +152,9 @@ mod redirect {
             target,
             original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
             client: peer.ip(),
+            source_port: peer.port(),
+            destination_ip: Some(orig.ip()),
+            udp: false,
             mac: client_mac,
             transparent: true,
         };
@@ -279,6 +282,10 @@ async fn handle_socks5(
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
+    #[cfg(feature = "udp")]
+    if req[0] == 5 && req[1] == 3 && req[2] == 0 && state.current.read().unwrap().config.udp {
+        return crate::udp::associate(client, peer, state, req[3]).await;
+    }
     if req[0] != 5 || req[1] != 1 {
         let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         return Ok(());
@@ -323,7 +330,7 @@ async fn handle_socks5(
         }
     }
 
-    let route = FlowRoute::mixed(&state, target, peer.ip());
+    let route = FlowRoute::mixed(&state, target, peer);
     forward_tcp(client, state, route, Protocol::Socks).await
 }
 
@@ -400,7 +407,7 @@ async fn handle_http_proxy(
                 return Ok(());
             }
         }
-        let route = FlowRoute::mixed(&state, target, peer.ip());
+        let route = FlowRoute::mixed(&state, target, peer);
         let client = PrefixedStream::new(client, raw[hdr_end..].to_vec());
         forward_tcp(client, state, route, Protocol::Connect).await?;
     } else if let Ok(u) = url::Url::parse(uri) {
@@ -426,7 +433,7 @@ async fn handle_http_proxy(
         rewritten.push_str("\r\n");
         let mut request = rewritten.into_bytes();
         request.extend_from_slice(&raw[hdr_end..]);
-        let route = FlowRoute::mixed(&state, target, peer.ip());
+        let route = FlowRoute::mixed(&state, target, peer);
         forward_tcp(client, state, route, Protocol::Http(request)).await?;
     }
     Ok(())
@@ -439,14 +446,21 @@ pub struct FlowRoute {
     pub target: TargetAddr,
     original_ip: Option<IpAddr>,
     pub client: IpAddr,
+    pub source_port: u16,
+    pub destination_ip: Option<IpAddr>,
+    pub udp: bool,
     mac: Option<String>,
-    transparent: bool,
+    pub(crate) transparent: bool,
 }
 
 impl FlowRoute {
-    pub(crate) fn mixed(state: &State, target: TargetAddr, client: IpAddr) -> Self {
+    pub(crate) fn mixed(state: &State, target: TargetAddr, peer: SocketAddr) -> Self {
+        let client = peer.ip();
         Self {
             original_ip: target.ip(),
+            source_port: peer.port(),
+            destination_ip: target.ip(),
+            udp: false,
             target,
             client,
             mac: state.devices.lookup_mac(client),

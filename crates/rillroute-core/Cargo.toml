@@ -9,6 +9,7 @@ description = "Ultra-light, zero-GC Rust proxy and routing engine"
 
 [features]
 default = []
+udp = []
 yaml = []
 dns = []
 redirect = []

@@ -52,6 +52,9 @@ impl AppConfig {
             if !matches!(
                 k,
                 "mixed-port"
+                    | "udp"
+                    | "udp-max-sessions"
+                    | "udp-timeout"
                     | "socks-port"
                     | "port"
                     | "redir-port"
@@ -147,6 +150,17 @@ impl AppConfig {
             "debug" | "info" | "warning" | "error" | "silent"
         ) {
             return Err("log-level 无效".into());
+        }
+        cfg.udp = flag(&v, "udp", false)?;
+        if let Some(x) = v.get("udp-timeout") {
+            cfg.udp_timeout = x.as_u64().ok_or("udp-timeout 无效")?;
+        }
+        if let Some(x) = v.get("udp-max-sessions") {
+            cfg.udp_max_sessions = Some(
+                x.as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or("udp-max-sessions 无效")?,
+            );
         }
         cfg.rules.custom_rules = bundle.rules;
         if let Some(p) = v.get("rule-providers") {

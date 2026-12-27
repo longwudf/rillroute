@@ -18,6 +18,11 @@ pub struct SpeedPoint {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlowSnapshot {
+    pub network: &'static str,
+    pub source_port: u16,
+    pub destination_ip: String,
+    pub start: u64,
+    pub chains: Vec<String>,
     pub id: u64,
     pub client: String,
     pub host: String,
@@ -39,6 +44,7 @@ struct ActiveFlow {
     rule: String,
     via: String,
     started: Instant,
+    wall: u64,
     last_active: Instant,
     last_bytes: u64,
     up: Arc<AtomicU64>,
@@ -143,6 +149,10 @@ impl Telemetry {
                 rule,
                 via,
                 started: now,
+                wall: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
                 last_active: now,
                 last_bytes: 0,
                 up: up.clone(),
@@ -238,6 +248,15 @@ impl Telemetry {
             .filter(|f| f.connected)
             .map(|f| FlowSnapshot {
                 id: f.id,
+                network: if f.route.udp { "udp" } else { "tcp" },
+                source_port: f.route.source_port,
+                destination_ip: f
+                    .route
+                    .destination_ip
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+                start: f.wall,
+                chains: f.chain.iter().rev().cloned().collect(),
                 client: f.route.client.to_string(),
                 host: f.route.target.host_string(),
                 port: f.route.target.port(),
@@ -281,7 +300,7 @@ impl Telemetry {
                 if total != f.last_bytes {
                     f.last_bytes = total;
                     f.last_active = now;
-                } else if now.duration_since(f.last_active) >= IDLE_TIMEOUT {
+                } else if !f.route.udp && now.duration_since(f.last_active) >= IDLE_TIMEOUT {
                     if let Some(tx) = f.close_tx.take() {
                         expired.push(tx);
                     }

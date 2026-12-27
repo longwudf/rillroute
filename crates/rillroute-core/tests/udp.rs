@@ -1,0 +1,163 @@
+#![cfg(all(feature = "udp", feature = "yaml"))]
+use rillroute_core::{netutil::TargetAddr, Config, Engine, EngineHandle};
+use std::{net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::{sleep, timeout},
+};
+async fn local() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").await.unwrap()
+}
+async fn setup(extra: &str) -> (EngineHandle, SocketAddr) {
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let cfg = Config::from_yaml(&format!(
+        "mixed-port: {}\nudp: true\nudp-timeout: 1\n{extra}",
+        addr.port()
+    ))
+    .unwrap();
+    let h = Engine::builder(cfg).build().unwrap().start().await.unwrap();
+    (h, addr)
+}
+async fn associate(addr: SocketAddr) -> (TcpStream, UdpSocket) {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut buf = [0; 12];
+    tcp.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf[..6], &[5, 0, 5, 0, 0, 1]);
+    let s = local().await;
+    s.connect(("127.0.0.1", u16::from_be_bytes([buf[10], buf[11]])))
+        .await
+        .unwrap();
+    (tcp, s)
+}
+async fn echo() -> SocketAddr {
+    let sock = local().await;
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut data = vec![0; 65536];
+        while let Ok((n, peer)) = sock.recv_from(&mut data).await {
+            sock.send_to(&data[..n], peer).await.unwrap();
+        }
+    });
+    addr
+}
+async fn roundtrip(s: &UdpSocket, target: SocketAddr, data: &[u8]) {
+    let mut req = vec![0, 0, 0];
+    req.extend(TargetAddr::Ip(target).to_socks5_bytes());
+    req.extend(data);
+    s.send(&req).await.unwrap();
+    let mut out = vec![0; 65536];
+    let n = timeout(Duration::from_secs(3), s.recv(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&out[..n], req);
+}
+async fn count(h: &EngineHandle, n: usize) {
+    timeout(Duration::from_secs(4), async {
+        while h.udp_sessions() != n || h.telemetry().snapshot_flows().len() != n {
+            sleep(Duration::from_millis(2)).await
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn echo_500_and_idle() {
+    let (h, a) = setup("").await;
+    let addr = echo().await;
+    for i in 0..500u16 {
+        let (tcp, s) = associate(a).await;
+        roundtrip(&s, addr, &i.to_be_bytes()).await;
+        drop(tcp);
+        if i % 20 == 19 {
+            count(&h, 0).await
+        }
+    }
+    let (_tcp, s) = associate(a).await;
+    roundtrip(&s, addr, &vec![3; 48000]).await;
+    count(&h, 1).await;
+    count(&h, 0).await;
+    h.shutdown().await;
+}
+#[tokio::test]
+async fn selective_udp() {
+    let first = echo().await;
+    let second = echo().await;
+    let (h,a)=setup(&format!("proxy-groups: [{{name: G, type: select, proxies: [DIRECT, REJECT]}}]\nrules:\n - DST-PORT,{},G\n - MATCH,DIRECT",first.port())).await;
+    let (_tcp, s) = associate(a).await;
+    roundtrip(&s, first, b"one").await;
+    roundtrip(&s, second, b"two").await;
+    let ids = || {
+        h.telemetry()
+            .snapshot_flows()
+            .into_iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>()
+    };
+    let before = ids();
+    assert_eq!(h.reload(h.config()).await.unwrap(), 0);
+    assert_eq!(ids(), before);
+    assert_eq!(h.select_proxy("G", "REJECT").unwrap(), 1);
+    count(&h, 1).await;
+    roundtrip(&s, second, b"still here").await;
+    assert_eq!(ids(), [before[0]]);
+    h.shutdown().await;
+}
+#[cfg(feature = "dns")]
+#[tokio::test]
+async fn fake_ip_source_and_dns() {
+    let dns = local().await.local_addr().unwrap();
+    let real = echo().await;
+    let (h,a)=setup(&format!("dns:\n enable: true\n listen: {dns}\n enhanced-mode: fake-ip\nhosts:\n echo.example.org: 127.0.0.1\nrules:\n - DOMAIN,echo.example.org,DIRECT\n - MATCH,REJECT")).await;
+    let (_tcp, s) = associate(a).await;
+    let q=b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04echo\x07example\x03org\x00\x00\x01\x00\x01";
+    // An actual local DNS service answers through the SOCKS relay.
+    let mut cfg = h.config();
+    cfg.rules.custom_rules.insert(
+        0,
+        rillroute_core::sub::parse_clash_rule_line(&format!("DST-PORT,{},DIRECT", dns.port()))
+            .unwrap(),
+    );
+    h.reload(cfg.clone()).await.unwrap();
+    let mut request = vec![0, 0, 0];
+    request.extend(TargetAddr::Ip(dns).to_socks5_bytes());
+    request.extend(q);
+    s.send(&request).await.unwrap();
+    let mut reply = [0; 512];
+    let n = timeout(Duration::from_secs(3), s.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[n - 4..n], &[127, 0, 0, 1]);
+    cfg.dns.hosts.clear();
+    cfg.rules.custom_rules[1].target = "REJECT".into();
+    h.reload(cfg.clone()).await.unwrap();
+    s.send(&request).await.unwrap();
+    let n = timeout(Duration::from_secs(3), s.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let octets: [u8; 4] = reply[n - 4..n].try_into().unwrap();
+    assert_eq!(octets[..2], [198, 18]);
+    let fake = SocketAddr::new(octets.into(), real.port());
+    cfg.rules.custom_rules[1].target = "DIRECT".into();
+    cfg.dns
+        .hosts
+        .insert("echo.example.org".into(), "127.0.0.1".into());
+    h.reload(cfg).await.unwrap();
+    roundtrip(&s, fake, b"mapped").await;
+    assert!(h
+        .telemetry()
+        .snapshot_flows()
+        .iter()
+        .any(|f| f.host == "echo.example.org" && f.destination_ip == fake.ip().to_string()));
+    h.shutdown().await;
+}

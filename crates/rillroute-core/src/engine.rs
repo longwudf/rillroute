@@ -88,6 +88,8 @@ impl Engine {
             snap.rules.clone(),
         ));
         let state = Arc::new(State {
+            #[cfg(feature = "udp")]
+            nat: crate::udp::Nat::new(b.slots),
             stop: tokio::sync::watch::channel(false).0,
             slots: Arc::new(Semaphore::new(b.slots)),
             devices: b.devices,
@@ -244,6 +246,16 @@ impl Config {
         if self.standard {
             crate::yaml::validate(self)?;
         }
+        if self.udp && !cfg!(feature = "udp") {
+            return Err("FeatureDisabled: udp".into());
+        }
+        if !(1..=3600).contains(&self.udp_timeout)
+            || self
+                .udp_max_sessions
+                .is_some_and(|v| !(1..=256).contains(&v))
+        {
+            return Err("UDP 会话数应为 1..256，超时应为 1..3600 秒".into());
+        }
         let mut addresses = std::collections::HashSet::new();
         for &(kind, addr) in &self.listeners {
             if kind == Listener::Redirect && !cfg!(all(target_os = "linux", feature = "redirect")) {
@@ -332,6 +344,10 @@ impl EngineHandle {
             .controller_secret
             .clone()
     }
+    #[cfg(feature = "udp")]
+    pub fn udp_sessions(&self) -> usize {
+        self.0.state.nat.len()
+    }
     pub fn telemetry(&self) -> &Telemetry {
         &self.0.state.telemetry
     }
@@ -362,6 +378,8 @@ impl EngineHandle {
     pub async fn shutdown(&self) {
         let mut tasks = self.0.tasks.lock().await;
         self.0.state.stop.send_replace(true);
+        #[cfg(feature = "udp")]
+        self.0.state.nat.clear();
         self.0.timer.0.abort();
         self.0.refresh.0.abort();
         for (_, mut service) in tasks.drain() {
@@ -448,6 +466,10 @@ impl EngineHandle {
         #[cfg(feature = "dns")]
         st.dns.update(next.config.dns.clone(), next.rules.clone());
         tasks.retain(|k, _| next.config.listeners.contains(k));
+        #[cfg(feature = "udp")]
+        if !next.config.udp {
+            st.nat.clear();
+        }
         *old = next;
         self.telemetry().set_enabled(old.config.enabled);
         let count =
@@ -583,7 +605,7 @@ mod tests {
             let route = FlowRoute::mixed(
                 &h.0.state,
                 TargetAddr::Domain("test.example".into(), 443),
-                "127.0.0.1".parse().unwrap(),
+                "127.0.0.1:1234".parse().unwrap(),
             );
             let (_, _, _, rx) = h.telemetry().register_flow(
                 route,

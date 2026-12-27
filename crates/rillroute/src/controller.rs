@@ -186,9 +186,7 @@ async fn dispatch(
             }
             json!({"providers":p})
         }
-        ("GET", "/connections") => {
-            json!({"uploadTotal":t.up_total.load(Ordering::Relaxed),"downloadTotal":t.down_total.load(Ordering::Relaxed),"connections":t.snapshot_flows().into_iter().map(|f|json!({"id":f.id.to_string(),"metadata":{"network":"tcp","host":f.host,"sourceIP":f.client,"destinationPort":f.port.to_string(),"type":f.via},"upload":f.up,"download":f.down,"chains":[f.node],"rule":f.rule})).collect::<Vec<_>>()})
-        }
+        ("GET", "/connections") => connections(h),
         ("DELETE", "/connections") => {
             t.disconnect_all();
             return Ok(ok);
@@ -244,4 +242,32 @@ async fn dispatch(
         _ => return Ok(missing),
     };
     Ok((200, value))
+}
+
+// UTC Gregorian date from a Unix timestamp.
+fn timestamp(t: u64) -> String {
+    let z = t / 86400 + 719468;
+    let era = z / 146097;
+    let d = z % 146097;
+    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+    let day = d - (365 * y + y / 4 - y / 100);
+    let mp = (5 * day + 2) / 153;
+    let dd = day - (153 * mp + 2) / 5 + 1;
+    let mm = (mp + 2) % 12 + 1;
+    let yyyy = y + era * 400 + u64::from(mm <= 2);
+    format!(
+        "{yyyy:04}-{mm:02}-{dd:02}T{:02}:{:02}:{:02}Z",
+        t / 3600 % 24,
+        t / 60 % 60,
+        t % 60
+    )
+}
+pub(crate) fn connections(h: &EngineHandle) -> Value {
+    let t = h.telemetry();
+    let rows=t.snapshot_flows().into_iter().map(|f|{
+ let desc=f.rule.split(" → ").next().unwrap_or("");
+ let (rule,payload)=desc.split_once(',').unwrap_or((desc,""));
+ json!({"id":f.id.to_string(),"metadata":{"network":f.network,"type":f.via,"sourceIP":f.client,"sourcePort":f.source_port.to_string(),"destinationIP":f.destination_ip,"destinationPort":f.port.to_string(),"host":f.host},"upload":f.up,"download":f.down,"start":timestamp(f.start),"chains":f.chains,"rule":rule,"rulePayload":payload})
+ }).collect::<Vec<_>>();
+    json!({"uploadTotal":t.up_total.load(Ordering::Relaxed),"downloadTotal":t.down_total.load(Ordering::Relaxed),"connections":rows})
 }

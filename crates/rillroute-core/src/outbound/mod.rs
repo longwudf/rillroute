@@ -23,6 +23,19 @@ pub type DialFuture<'a> = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + S
 pub trait Outbound: Send + Sync {
     fn name(&self) -> &str;
     fn kind(&self) -> &str;
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, _target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "此出口未启用 UDP",
+            ))
+        })
+    }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a>;
 }
 

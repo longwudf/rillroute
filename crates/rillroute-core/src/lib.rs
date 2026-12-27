@@ -17,6 +17,8 @@ pub mod sub;
 pub mod telemetry;
 pub mod tls;
 pub mod transport;
+#[cfg(feature = "udp")]
+pub mod udp;
 #[cfg(feature = "yaml")]
 mod yaml;
 pub use config::AppConfig as Config;

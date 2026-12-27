@@ -9,6 +9,8 @@ pub struct Snapshot {
     pub proxies: Arc<ProxyManager>,
 }
 pub struct State {
+    #[cfg(feature = "udp")]
+    pub(crate) nat: crate::udp::Nat,
     pub stop: tokio::sync::watch::Sender<bool>,
     pub current: RwLock<Snapshot>,
     pub slots: Arc<tokio::sync::Semaphore>,

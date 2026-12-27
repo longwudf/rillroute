@@ -18,6 +18,14 @@ impl DirectOutbound {
 }
 
 impl Outbound for DirectOutbound {
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, target: &'a TargetAddr) -> crate::udp::Dial<'a> {
+        Box::pin(crate::udp::direct(target, self.upstream_dns))
+    }
     fn name(&self) -> &str {
         "DIRECT"
     }
