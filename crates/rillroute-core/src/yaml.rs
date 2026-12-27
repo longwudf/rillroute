@@ -61,6 +61,7 @@ impl AppConfig {
                     | "mode"
                     | "log-level"
                     | "ipv6"
+                    | "external-controller-cors"
                     | "external-controller"
                     | "secret"
                     | "proxies"
@@ -248,6 +249,21 @@ impl AppConfig {
                 return Err("控制器端口无效或非本地控制器缺少 secret".into());
             }
             cfg.controller = Some(a);
+        }
+        if let Some(cors) = v.get("external-controller-cors") {
+            if !cors.is_mapping() {
+                return Err("external-controller-cors 需要映射".into());
+            }
+            cfg.cors.private_network = flag(cors, "allow-private-network", false)?;
+            cfg.cors.origins = strings(cors, "allow-origins")?;
+            for origin in &cfg.cors.origins {
+                let u = url::Url::parse(origin).map_err(|_| "无效的 CORS 来源")?;
+                if !matches!(u.scheme(), "http" | "https")
+                    || u.origin().ascii_serialization() != *origin
+                {
+                    return Err("需要精确的 HTTP(S) 来源".into());
+                }
+            }
         }
         cfg.dns.filter_ipv6 = !flag(&v, "ipv6", true)?;
         if let Some(d) = v.get("dns") {

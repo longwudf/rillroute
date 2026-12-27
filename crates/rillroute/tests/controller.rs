@@ -22,7 +22,7 @@ fn authenticated_controller_reload() {
         .local_addr()
         .unwrap();
     let path = std::env::temp_dir().join(format!("rr-admin-{}.yaml", std::process::id()));
-    let yaml=format!("external-controller: {addr}\nsecret: test\nproxy-groups: [{{name: G, type: select, proxies: [DIRECT, REJECT]}}]\nrules: [\"MATCH,G\"]\n");
+    let yaml=format!("external-controller: {addr}\nsecret: test\nexternal-controller-cors:\n  allow-origins: [https://panel.example]\n  allow-private-network: true\nproxy-groups: [{{name: G, type: select, proxies: [DIRECT, REJECT]}}]\nrules: [\"MATCH,G\"]\n");
     fs::write(&path, &yaml).unwrap();
     let _child = Server(
         Command::new(env!("CARGO_BIN_EXE_rillroute"))
@@ -48,6 +48,22 @@ fn authenticated_controller_reload() {
         s
     };
     assert!(request("GET /version", "bad", "").starts_with("HTTP/1.1 401"));
+    assert!(request("GET /version", "test", "").contains(r#""meta":true"#));
+    let preflight = |origin: &str, pna: bool| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s,"OPTIONS /version HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: {pna}\r\n\r\n").unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        response
+    };
+    let ok = preflight("https://panel.example", true);
+    assert!(
+        ok.contains("204 No Content")
+            && ok.contains("Access-Control-Allow-Private-Network: true")
+            && ok.contains("Access-Control-Allow-Origin: https://panel.example")
+    );
+    assert!(!preflight("https://panel.example", false).contains("Allow-Private-Network"));
+    assert!(preflight("https://other.example", true).contains("403 Forbidden"));
     for p in [
         "health",
         "proxies",

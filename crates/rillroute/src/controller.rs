@@ -11,7 +11,8 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 type Reload = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
-async fn reply(s: &mut TcpStream, code: u16, v: Value) -> io::Result<()> {
+use tokio::time::{timeout, timeout_at, Duration, Instant};
+async fn reply(s: &mut TcpStream, cors: &str, code: u16, v: Value) -> io::Result<()> {
     let body = if code == 204 {
         vec![]
     } else {
@@ -26,14 +27,16 @@ async fn reply(s: &mut TcpStream, code: u16, v: Value) -> io::Result<()> {
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
-    s.write_all(format!("HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
-    s.write_all(&body).await
+    timeout(Duration::from_secs(10),async{
+    s.write_all(format!("HTTP/1.1 {code} {status}\r\n{cors}Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
+    s.write_all(&body).await}).await?
 }
 pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut chunk = [0; 1024];
+    let deadline = Instant::now() + Duration::from_secs(15);
     let end = loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = timeout_at(deadline, stream.read(&mut chunk)).await??;
         if n == 0 || raw.len() + n > 16384 {
             return Ok(());
         }
@@ -49,6 +52,7 @@ pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Re
     let mut token = "";
     let mut length = 0;
     let mut origin = None;
+    let mut private = false;
     let mut host = "";
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -56,30 +60,52 @@ pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Re
                 "authorization" => token = v.trim().strip_prefix("Bearer ").unwrap_or(""),
                 "content-length" => length = v.trim().parse::<usize>().unwrap_or(usize::MAX),
                 "transfer-encoding" => return Ok(()),
+                "access-control-request-private-network" => private = v.trim() == "true",
+                "origin" if origin.is_some() => return Ok(()),
                 "origin" => origin = Some(v.trim()),
                 "host" => host = v.trim(),
                 _ => {}
             }
         }
     }
-    if origin.is_some_and(|o| o.strip_prefix("http://") != Some(host)) {
-        return reply(&mut stream, 403, json!({})).await;
+    let (secret, cfg) = h.controller_policy();
+    let mut cors = String::new();
+    if let Some(o) = origin {
+        let same = o.strip_prefix("http://") == Some(host);
+        let local = host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+            || host.split(':').next() == Some("localhost");
+        if !(same && (local || !secret.is_empty())
+            || !secret.is_empty() && cfg.origins.iter().any(|v| v == o))
+        {
+            return reply(&mut stream, "", 403, json!({})).await;
+        }
+        cors=format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, PUT, PATCH, DELETE, OPTIONS\r\n");
+        if method == "OPTIONS" && private && cfg.private_network && !secret.is_empty() {
+            cors.push_str("Access-Control-Allow-Private-Network: true\r\n");
+        }
+    }
+    if method == "OPTIONS" {
+        return reply(&mut stream, &cors, 204, Value::Null).await;
     }
     if length > 65536 {
-        return reply(&mut stream, 400, json!({})).await;
+        return reply(&mut stream, &cors, 400, json!({})).await;
+    }
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    if !secret.is_empty() && !bool::from(secret.as_bytes().ct_eq(token.as_bytes())) {
+        return reply(&mut stream, &cors, 401, json!({})).await;
     }
     let mut body = raw[end..].to_vec();
     let n = body.len().min(length);
     body.resize(length, 0);
-    stream.read_exact(&mut body[n..]).await?;
-    let secret = h.controller_secret();
-    if !secret.is_empty() && !bool::from(secret.as_bytes().ct_eq(token.as_bytes())) {
-        return reply(&mut stream, 401, json!({})).await;
+    timeout(Duration::from_secs(15), stream.read_exact(&mut body[n..])).await??;
+    if h.controller_secret() != secret {
+        return reply(&mut stream, "", 401, json!({})).await;
     }
-    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     let result = dispatch(method, path, query, &body, &h, tx).await;
     let (code, value) = result.unwrap_or_else(|e| (400, json!({"message":e})));
-    reply(&mut stream, code, value).await
+    reply(&mut stream, &cors, code, value).await
 }
 fn decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s)
@@ -104,7 +130,9 @@ async fn dispatch(
             .ok_or_else(|| format!("缺少 {k}"))
     };
     let value = match (method, path) {
-        ("GET", "/version") => json!({"version":concat!("RillRoute ",env!("CARGO_PKG_VERSION"))}),
+        ("GET", "/version") => {
+            json!({"meta":true,"version":concat!("RillRoute ",env!("CARGO_PKG_VERSION"))})
+        }
         ("GET", "/health") => {
             let alive = h.healthy().await;
             return Ok((if alive { 200 } else { 503 }, json!({"ok":alive})));

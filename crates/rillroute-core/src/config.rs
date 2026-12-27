@@ -525,6 +525,8 @@ impl Default for TrafficControlConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(skip)]
+    pub cors: Cors,
+    #[serde(skip)]
     pub listeners: Vec<(Listener, std::net::SocketAddr)>,
     #[serde(skip)]
     pub controller: Option<std::net::SocketAddr>,
@@ -585,6 +587,7 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            cors: Cors::default(),
             listeners: Vec::new(),
             controller: None,
             standard: false,
@@ -766,4 +769,10 @@ pub enum Listener {
     Socks,
     Dns,
     Redirect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cors {
+    pub origins: Vec<String>,
+    pub private_network: bool,
 }

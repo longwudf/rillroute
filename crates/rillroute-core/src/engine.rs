@@ -318,6 +318,10 @@ impl EngineHandle {
     pub fn config(&self) -> Config {
         self.0.state.current.read().unwrap().config.clone()
     }
+    pub fn controller_policy(&self) -> (String, crate::config::Cors) {
+        let s = self.0.state.current.read().unwrap();
+        (s.config.controller_secret.clone(), s.config.cors.clone())
+    }
     pub fn controller_secret(&self) -> String {
         self.0
             .state

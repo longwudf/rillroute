@@ -155,11 +155,7 @@ impl Admin {
                 let tx = _tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
-                        controller::serve(stream, h, tx),
-                    )
-                    .await;
+                    let _ = controller::serve(stream, h, tx).await;
                 });
             }
             return Ok(());
