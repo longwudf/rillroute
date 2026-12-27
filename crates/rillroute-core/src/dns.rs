@@ -398,6 +398,7 @@ impl DnsServerState {
                 53,
             )
         };
+        if s.starts_with("tcp://"){return forward_tcp_dns(sa,req).await}
         self.forward_udp_tcp(sa, req).await
     }
 

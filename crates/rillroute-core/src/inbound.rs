@@ -193,6 +193,7 @@ fn verify_mixed_auth(cfg: &MixedConfig, user: &str, pass: &str) -> bool {
     if !cfg.require_auth {
         return true;
     }
+    if !cfg.users.is_empty(){return cfg.users.get(user).is_some_and(|hash|*hash==crate::tls::sha256_hex(pass.as_bytes()))}
     user == cfg.username && crate::tls::sha256_hex(pass.as_bytes()) == cfg.password_sha256
 }
 

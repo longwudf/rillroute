@@ -17,5 +17,6 @@ pub mod tls;
 pub mod transport;
 pub mod outbound;
 mod engine;
+#[cfg(feature="yaml")] mod yaml;
 pub use config::AppConfig as Config;
 pub use engine::{Engine,EngineBuilder,EngineHandle};

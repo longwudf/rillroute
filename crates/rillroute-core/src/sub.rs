@@ -422,6 +422,9 @@ fn val_bool(v: &serde_yaml_ng::Value, key: &str) -> bool {
 fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
     let doc: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(text).map_err(|e| format!("YAML 解析失败: {e}"))?;
+    parse_doc(&doc)
+}
+pub(crate) fn parse_doc(doc:&serde_yaml_ng::Value)->Result<ParsedBundle,String>{
     let mut bundle = ParsedBundle {
         format: "Clash YAML".into(),
         ..Default::default()

@@ -228,6 +228,7 @@ impl ProxyManager {
                     }
                 }
             }
+            if cfg.standard && members.is_empty(){return Err(format!("策略组为空: {}",g.name))}
             // Never send a scoped pool's traffic to another source or DIRECT
             // if its subscription is removed or the filter becomes empty.
             let empty_exit = if g.source_id.is_some()

@@ -1,1 +1,87 @@
-fn main(){ println!("RillRoute {}",env!("CARGO_PKG_VERSION")); }
+use rillroute_core::{Config,Engine,host::ResourceProvider};
+use std::path::{Path,PathBuf};
+struct Resources;
+impl ResourceProvider for Resources{
+ fn memory_kib(&self)->Option<u64>{
+ #[cfg(target_os="linux")]
+ {let m=std::fs::read_to_string("/proc/meminfo").ok()?;
+ let total=m.lines().find_map(|l|l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse::<u64>().ok()?;
+ let limit=std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|v|v.trim().parse::<u64>().ok()).map(|v|v/1024);
+ return Some(total.min(limit.unwrap_or(total)))}
+ #[cfg(not(target_os="linux"))] None
+ }
+}
+#[cfg(feature="yaml")]
+fn load(path:&Path)->Result<Config,String>{
+ use std::io::Read;
+ let mut raw=String::new();
+ std::fs::File::open(path).and_then(|f|f.take(2097153).read_to_string(&mut raw)).map_err(|e|format!("{}: {e}",path.display()))?;
+ let cfg=Config::from_yaml_in(&raw,path.parent().unwrap_or(Path::new(".")))?;
+ if cfg.controller.is_some() && !cfg!(feature="controller"){return Err("需要 controller feature".into())}
+ Ok(cfg)
+}
+#[cfg(not(feature="yaml"))]
+fn load(_: &Path)->Result<Config,String>{Err("需要 yaml feature".into())}
+fn main(){
+ if let Err(e)=run(){eprintln!("RillRoute: {e}");std::process::exit(1)}
+}
+fn run()->Result<(),String>{
+ let mut args=std::env::args_os().skip(1);
+ let mut file=None;let mut dir=PathBuf::from(".");let mut test=false;
+ while let Some(arg)=args.next(){match arg.to_str(){
+ Some("-v"|"--version")=>{println!("RillRoute {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ Some("-h"|"--help")=>{println!("rillroute [-t] [-d DIR] [-f config.yaml] [-v]");return Ok(())}
+ Some("-f")=>file=Some(PathBuf::from(args.next().ok_or("-f 需要路径")?)),
+ Some("-d")=>dir=PathBuf::from(args.next().ok_or("-d 需要目录")?),
+ Some("-t")=>test=true,
+ _=>return Err(format!("未知参数 {arg:?}"))
+ }}
+ let path=file.unwrap_or_else(||dir.join("config.yaml"));
+ let cfg=load(&path)?;
+ let mut builder=Engine::builder(cfg).resources(&Resources);
+ let pem=dir.join("ca-certificates.crt");
+ if pem.exists(){builder=builder.ca_pem(&std::fs::read(pem).map_err(|e|e.to_string())?)?}
+ let engine=builder.build()?;
+ if test{println!("配置有效");return Ok(())}
+ tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?.block_on(serve(engine,path))
+}
+async fn serve(engine:Engine,path:PathBuf)->Result<(),String>{
+ #[cfg(unix)]use tokio::signal::unix::{signal,SignalKind};
+ #[cfg(unix)]let mut term=signal(SignalKind::terminate()).map_err(|e|e.to_string())?;
+ #[cfg(unix)]let mut hup=signal(SignalKind::hangup()).map_err(|e|e.to_string())?;
+ let handle=engine.start().await?;
+ let mut admin=Admin::start(&handle).await?;
+ eprintln!("RillRoute {} ready",env!("CARGO_PKG_VERSION"));
+ loop{
+ tokio::select!{
+ _=tokio::signal::ctrl_c()=>break,
+ _=async{#[cfg(unix)]term.recv().await;#[cfg(not(unix))]std::future::pending::<()>().await;}=>break,
+ _=async{#[cfg(unix)]hup.recv().await;#[cfg(not(unix))]std::future::pending::<()>().await;}=>{
+ if let Err(e)=reload(&handle,&path,&mut admin).await{eprintln!("重载失败 {e}")}
+ },
+ result=admin.next(&handle,&path)=>result?,
+ }
+ }
+ handle.shutdown().await;
+ Ok(())
+}
+use rillroute_core::EngineHandle;
+struct Admin(Option<tokio::net::TcpListener>);
+impl Admin{
+ async fn bind(addr:Option<std::net::SocketAddr>)->Result<Self,String>{
+ if let Some(a)=addr{return Ok(Self(Some(tokio::net::TcpListener::bind(a).await.map_err(|e|e.to_string())?)))}
+ Ok(Self(None))
+ }
+ async fn start(handle:&EngineHandle)->Result<Self,String>{Self::bind(handle.config().controller).await}
+ async fn next(&mut self,_handle:&EngineHandle,_path:&Path)->Result<(),String>{
+ if self.0.is_none(){std::future::pending::<()>().await}
+ std::future::pending().await
+ }
+}
+async fn reload(handle:&EngineHandle,path:&Path,admin:&mut Admin)->Result<(),String>{
+ let cfg=load(path)?;
+ let next=if cfg.controller!=handle.config().controller{Some(Admin::bind(cfg.controller).await?)}else{None};
+ handle.reload(cfg).await?;
+ if let Some(a)=next{*admin=a;}
+ Ok(())
+}

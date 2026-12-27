@@ -82,6 +82,7 @@ fn prepare(cfg:Config,upstream:SocketAddr)->Result<Snapshot>{
 }
 impl Config{
  pub fn validate(&self)->Result<()>{
+ #[cfg(feature="yaml")] if self.standard{crate::yaml::validate(self)?;}
  let mut addresses=std::collections::HashSet::new();
  for &(kind,addr) in &self.listeners{
  if kind==Listener::Redirect && !cfg!(all(target_os="linux",feature="redirect")){return Err("REDIRECT 需要 Linux 和 redirect feature".into())}

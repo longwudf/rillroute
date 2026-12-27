@@ -439,6 +439,7 @@ impl Default for SniffConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MixedConfig {
+ #[serde(skip)] pub users:std::sync::Arc<HashMap<String,String>>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_mixed_port")]
@@ -463,7 +464,7 @@ impl Default for MixedConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            port: 7890,
+            users:Default::default(),port: 7890,
             allow_lan: true,
             allowed_client: String::new(),
             require_auth: false,
@@ -525,8 +526,7 @@ pub struct AppConfig {
  pub controller:Option<std::net::SocketAddr>,
  #[serde(skip)]
  pub standard:bool,
- #[serde(skip)]
- pub auth:HashMap<String,String>,
+
  #[serde(skip)]
  pub local_providers:HashMap<String,String>,
  #[serde(skip)]
@@ -581,7 +581,7 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            listeners:Vec::new(),controller:None,standard:false,auth:HashMap::new(),local_providers:HashMap::new(),log_level:"info".into(),
+            listeners:Vec::new(),controller:None,standard:false,local_providers:HashMap::new(),log_level:"info".into(),
             enabled: false,
             mode: RunMode::Rule,
             default_group: "PROXY".to_string(),
