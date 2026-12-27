@@ -1,0 +1,6 @@
+RillRoute 0.1.0 · GPL-3.0-only
+Derived from the Rust engine by longwudf, modified for standalone and embedded use.
+https://github.com/longwudf/rustclash/tree/1b7bb0ccbce27f40887776a83e2114dcfc829158
+Host integration reference by longwudf
+https://github.com/longwudf/zteplus-plugin-zteclash/tree/5e4deadbbdaa4c83ece04abfb2e3fedfa9a19a31
+GeoSite data attribution and hashes are in crates/rillroute-core/geosite/.
