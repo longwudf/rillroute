@@ -152,15 +152,54 @@ impl EngineHandle{
  let mut pending=Vec::new();
  for &k in &next.config.listeners{if !tasks.contains_key(&k){pending.push((k,bind(k).await?))}}
  let mut old=st.current.write().unwrap();
+ let mut changed=std::collections::HashSet::new();
+ let mut before=HashMap::new();
+ for src in &old.config.sources{for n in &src.nodes{before.insert(old.proxies.node_key(&src.id,&n.name),(src,n));}}
+ let mut relays=Vec::new();
+ for src in &next.config.sources{for n in &src.nodes{
+ let key=next.proxies.node_key(&src.id,&n.name);
+ if let Some(relay)=&n.dialer_proxy{relays.push((key,next.proxies.node_key(&src.id,relay)))}
+ if let Some(&(prev,node))=before.get(key){
+ if n!=node || src.options.family!=prev.options.family || old.config.effective_pin(prev,node)!=next.config.effective_pin(src,n) || old.config.skip_verify_active(prev,node)!=next.config.skip_verify_active(src,n){changed.insert(key.to_owned());}
+ }
+ }}
+ loop{let count=changed.len();for &(name,via) in &relays{if changed.contains(via){changed.insert(name.into());}}if count==changed.len(){break}}
  next.proxies.inherit_runtime(&old.proxies);
- for (n,v) in old.proxies.get_latencies(){if next.proxies.outbounds.contains_key(&n){next.proxies.record_latency(&n,v)}}
+ for (n,v) in old.proxies.get_latencies(){if !changed.contains(&n)&&next.proxies.outbounds.contains_key(&n){next.proxies.record_latency(&n,v)}}
  #[cfg(feature="dns")]
  st.dns.update(next.config.dns.clone(),next.rules.clone());
  tasks.retain(|k,_|next.config.listeners.contains(k));
  *old=next;
  self.telemetry().set_enabled(old.config.enabled);
- let count=self.telemetry().recheck_routes(&old.rules,&old.proxies,&old.config.mixed);
+ let count=self.telemetry().recheck_changed(&old.rules,&old.proxies,&old.config.mixed,&changed);
  for (k,s) in pending{tasks.insert(k,serve(k,s,st.clone(),self.0.roots.clone()));}
  Ok(count)
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use crate::{config::{Node,SubscriptionSource},inbound::FlowRoute,netutil::TargetAddr};
+ #[tokio::test]
+ async fn same_name_new_endpoint_invalidates_only_affected_chains(){
+ let mut cfg=Config::default();
+ cfg.sources.push(SubscriptionSource{id:"test".into(),nodes:["a","b","c"].map(|name|Node{name:name.into(),kind:"http".into(),server:"example.org".into(),port:443,dialer_proxy:(name=="c").then(||"a".into()),..Default::default()}).to_vec(),..Default::default()});
+ cfg.mixed.use_rules=false;
+ cfg.mixed.exit_target="c".into();
+ let h=Engine::builder(cfg.clone()).build().unwrap().start().await.unwrap();
+ let mut channels=Vec::new();
+ for _ in 0..20{
+ let route=FlowRoute::mixed(&h.0.state,TargetAddr::Domain("test.example".into(),443),"127.0.0.1".parse().unwrap());
+ let (_,_,_,rx)=h.telemetry().register_flow(route,vec!["c".into()],"c".into(),String::new(),String::new());
+ channels.push(rx);
+ }
+ cfg.sources[0].nodes[1].port=80;
+ assert_eq!(h.reload(cfg.clone()).await.unwrap(),0);
+ cfg.sources[0].nodes[0].port=80;
+ assert_eq!(h.reload(cfg.clone()).await.unwrap(),20);
+ for rx in channels{rx.await.unwrap()}
+ assert_eq!(h.reload(cfg).await.unwrap(),0);
+ h.shutdown().await;
  }
 }

@@ -416,7 +416,7 @@ pub struct FlowRoute {
 }
 
 impl FlowRoute {
-    fn mixed(state: &State, target: TargetAddr, client: IpAddr) -> Self {
+    pub(crate) fn mixed(state: &State, target: TargetAddr, client: IpAddr) -> Self {
         Self {
             original_ip: target.ip(),
             target,

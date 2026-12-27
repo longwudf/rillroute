@@ -178,6 +178,11 @@ impl DnsServerState {
     }
 
     pub fn update(&self, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) {
+ {
+ let old=self.policy.borrow();
+ let a=&old.config;
+ if a.custom_upstreams!=dns_cfg.custom_upstreams || a.nameserver_policy!=dns_cfg.nameserver_policy || a.fallback_upstreams!=dns_cfg.fallback_upstreams || a.hosts!=dns_cfg.hosts {self.cache.lock().unwrap().clear();}
+ }
         self.policy.send_replace(Arc::new(DnsPolicy { config: dns_cfg, rules }));
     }
 

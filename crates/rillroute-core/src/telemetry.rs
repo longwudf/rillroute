@@ -184,13 +184,16 @@ impl Telemetry {
         proxies: &crate::groups::ProxyManager,
         mixed: &crate::config::MixedConfig,
     ) -> usize {
+ self.recheck_changed(rules,proxies,mixed,&std::collections::HashSet::new())
+ }
+ pub(crate) fn recheck_changed(&self,rules:&crate::rules::RuleEngine,proxies:&crate::groups::ProxyManager,mixed:&crate::config::MixedConfig,changed:&std::collections::HashSet<String>)->usize{
         let mut count = 0;
         for flow in self.flows.lock().unwrap().values_mut() {
             if flow.close_tx.is_none() {
                 continue;
             }
             let (outbound, chain, rule) = flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
-            if outbound.name() == flow.node {
+            if outbound.name() == flow.node && !changed.contains(&flow.node) {
                 // A different rule or group can still reach the same real exit.
                 flow.chain = chain;
                 flow.rule = rule;

@@ -45,7 +45,7 @@ pub enum RulePreset {
     Custom,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default,PartialEq)]
 pub struct Node {
     pub name: String,
     #[serde(rename = "type")]
@@ -352,7 +352,7 @@ impl Default for RuleConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DnsConfig {
     #[serde(default = "default_true")]
     pub fake_ip: bool,
