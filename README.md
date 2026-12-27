@@ -1,0 +1,51 @@
+# RillRoute
+
+**纯 Rust · 零 GC · 超轻量跨平台代理与智能分流内核**
+
+RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端。单线程 Tokio 运行时配合连接配额、按需解码的域名规则和有界缓存，控制常驻开销。
+
+| v0.1.0 全功能构建 | AArch64 Linux musl |
+|---|---:|
+| 静态 ELF | 3.231 MiB |
+| XZ，单线程级别 6 | 1.734 MiB |
+
+- **精准断连**。切换策略或热重载时重算活动 TCP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
+- **智能选优**。支持 select、url-test、fallback、load-balance，自动测试共用四个并发槽位，并通过延迟容差降低频繁切换。
+- **低内存**。CLI 在 Linux 按内存容量选择 64、160 或 256 个连接槽位。其他平台默认 160 个。真机 RSS 需按具体负载测量。
+- **可嵌入**。应用可直接使用 [rillroute-core](crates/rillroute-core)，自行管理运行时、存储和界面。
+
+## 快速开始
+
+在工作区根目录使用 Rust 1.96.0 和 Cargo。Windows 可用 GNU 工具链配 MinGW-w64 或 MSVC 配 Visual Studio C++ 链接工具。
+
+```sh
+cargo build --locked --release -p rillroute
+./target/release/rillroute -t -f configs/minimal.yaml
+./target/release/rillroute -f configs/minimal.yaml
+```
+
+最小配置只在本机 7890 端口提供 HTTP 和 SOCKS5 TCP 入站，默认直连。Windows 使用 `target\release\rillroute.exe`。启用本地 DNS 和 REST 可选用 [example.yaml](configs/example.yaml)。使用 Ctrl+C 关闭，Unix 下可发送 SIGHUP 重载。
+
+## 构建选项
+
+核心库默认不启用可选能力。CLI 默认开启下列六个开关，监听器按 YAML 配置启动。
+
+| Feature | 内容 |
+|---|---|
+| yaml | 主配置加载与校验，命令行读取文件需要此项 |
+| dns | DNS UDP/TCP 监听、DoH、Fake-IP、域名策略 |
+| redirect | Linux IPv4 TCP REDIRECT |
+| quic | Hysteria2 和 TUIC v5 |
+| embedded-geosite | 13 组内置 MRS 数据 |
+| controller | CLI 的独立 REST 控制器 |
+
+```sh
+cargo build --locked --release -p rillroute --no-default-features --features yaml,dns
+cargo build --locked --release --workspace --all-features --target aarch64-unknown-linux-musl
+```
+
+## 使用指南
+
+[配置与重载](docs/configuration.md) · [嵌入 API](docs/embedding.md) · [资源基线](docs/baseline.md) · [版本记录](CHANGELOG.md) · [English](README.en.md)
+
+使用 [GNU GPL v3.0 only](LICENSE)。代码来源见 [NOTICE](NOTICE)，规则数据见 [快照清单](crates/rillroute-core/geosite/README.md)。
