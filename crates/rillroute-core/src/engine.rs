@@ -203,3 +203,14 @@ mod tests{
  h.shutdown().await;
  }
 }
+
+impl EngineHandle{
+ pub async fn delay(&self,name:&str,url:&str)->Result<u64>{
+ let pm=self.proxies();
+ if !pm.groups.contains_key(name)&&!pm.outbounds.contains_key(name){return Err("未知节点".into())}
+ let (out,_)=pm.resolve(name,"");
+ let probe=tls::ROOTS.scope(self.0.roots.clone(),crate::outbound::probe_outbound(&*out,url)).await?;
+ pm.record_latency(name,probe.millis as i64);
+ Ok(probe.millis)
+ }
+}

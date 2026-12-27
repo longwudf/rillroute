@@ -51,6 +51,8 @@ async fn serve(engine:Engine,path:PathBuf)->Result<(),String>{
  #[cfg(unix)]let mut hup=signal(SignalKind::hangup()).map_err(|e|e.to_string())?;
  let handle=engine.start().await?;
  let mut admin=Admin::start(&handle).await?;
+ let (tx,mut rx)=tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Result<(),String>>>(4);
+ let slots=std::sync::Arc::new(tokio::sync::Semaphore::new(16));
  eprintln!("RillRoute {} ready",env!("CARGO_PKG_VERSION"));
  loop{
  tokio::select!{
@@ -59,13 +61,16 @@ async fn serve(engine:Engine,path:PathBuf)->Result<(),String>{
  _=async{#[cfg(unix)]hup.recv().await;#[cfg(not(unix))]std::future::pending::<()>().await;}=>{
  if let Err(e)=reload(&handle,&path,&mut admin).await{eprintln!("重载失败 {e}")}
  },
- result=admin.next(&handle,&path)=>result?,
+ Some(reply)=rx.recv()=>{let _=reply.send(reload(&handle,&path,&mut admin).await);},
+ result=admin.next(&handle,&tx,&slots)=>result?,
  }
  }
  handle.shutdown().await;
  Ok(())
 }
 use rillroute_core::EngineHandle;
+#[cfg(feature="controller")]mod controller;
+
 struct Admin(Option<tokio::net::TcpListener>);
 impl Admin{
  async fn bind(addr:Option<std::net::SocketAddr>)->Result<Self,String>{
@@ -73,8 +78,19 @@ impl Admin{
  Ok(Self(None))
  }
  async fn start(handle:&EngineHandle)->Result<Self,String>{Self::bind(handle.config().controller).await}
- async fn next(&mut self,_handle:&EngineHandle,_path:&Path)->Result<(),String>{
- if self.0.is_none(){std::future::pending::<()>().await}
+ async fn next(&mut self,_handle:&EngineHandle,_tx:&tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<(),String>>>,_slots:&std::sync::Arc<tokio::sync::Semaphore>)->Result<(),String>{
+ #[cfg(feature="controller")]
+ if let Some(listener)=&self.0{
+ let (stream,_)=listener.accept().await.map_err(|e|e.to_string())?;
+ if let Ok(permit)=_slots.clone().try_acquire_owned(){
+ let h=_handle.clone();let tx=_tx.clone();
+ tokio::spawn(async move{
+ let _permit=permit;
+ let _=tokio::time::timeout(std::time::Duration::from_secs(20),controller::serve(stream,h,tx)).await;
+ });
+ }
+ return Ok(())
+ }
  std::future::pending().await
  }
 }
