@@ -1,0 +1,165 @@
+use crate::{config::Listener,groups::ProxyManager,health,host::*,inbound,rules::{RuleEngine,parse_rule_provider},state::{State,Snapshot},telemetry::Telemetry,tls,Config};
+use std::{collections::HashMap,net::SocketAddr,sync::{Arc,RwLock,atomic::Ordering},time::Duration};
+use tokio::{net::TcpListener,sync::{Mutex,Semaphore},task::JoinHandle};
+type Key=(Listener,SocketAddr);
+type Result<T>=std::result::Result<T,String>;
+pub struct EngineBuilder{
+ cfg:Config, upstream:SocketAddr, slots:usize,devices:Arc<dyn DeviceResolver>, reporter:Arc<dyn HostReporter>,roots:Arc<rustls::RootCertStore>
+}
+pub struct Engine(EngineBuilder,Snapshot);
+#[derive(Clone)]
+pub struct EngineHandle(Arc<Inner>);
+struct Inner{
+ state:Arc<State>,tasks:Mutex<HashMap<Key,Service>>,upstream:SocketAddr,roots:Arc<rustls::RootCertStore>,
+ timer:Job,
+}
+struct Job(JoinHandle<()>);
+impl Drop for Job{fn drop(&mut self){self.0.abort()}}
+struct Service{job:Job,probes:Vec<health::Probe>}
+impl Drop for Inner{fn drop(&mut self){self.state.stop.send_replace(true); self.state.telemetry.disconnect_all();}}
+impl Engine{
+ pub fn builder(cfg:Config)->EngineBuilder{
+ EngineBuilder{cfg,upstream:"1.1.1.1:53".parse().unwrap(),slots:160,devices:Arc::new(NoHost),reporter:Arc::new(NoHost),roots:tls::root_store()}
+ }
+ pub async fn start(self)->Result<EngineHandle>{
+ let Engine(b,snap)=self;
+ let keys=snap.config.listeners.clone();
+ #[cfg(feature="dns")]
+ let dns=Arc::new(crate::dns::DnsServerState::new(b.upstream,snap.config.dns.clone(),snap.rules.clone()));
+ let state=Arc::new(State{stop:tokio::sync::watch::channel(false).0,slots:Arc::new(Semaphore::new(b.slots)),devices:b.devices,telemetry:Arc::new(Telemetry::new(snap.config.enabled)),current:RwLock::new(snap),#[cfg(feature="dns")]dns});
+ let mut sockets=Vec::new();
+ for k in keys{sockets.push((k,bind(k).await?))}
+ let mut tasks=HashMap::new();
+ for (k,s) in sockets{tasks.insert(k,serve(k,s,state.clone(),b.roots.clone()));}
+ let st=state.clone();
+ let timer=Job(tokio::spawn(tls::ROOTS.scope(b.roots.clone(),async move{
+ let mut tick=tokio::time::interval(Duration::from_secs(2));
+ tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+ let mut checks=tokio::task::JoinSet::new();
+ let mut generation=None;
+ loop{tick.tick().await;
+ let t=&st.telemetry;t.sample_tick();
+ b.reporter.try_report(t.active.load(Ordering::Relaxed),t.up_total.load(Ordering::Relaxed),t.down_total.load(Ordering::Relaxed));
+ let s=st.current.read().unwrap();
+ let pm=s.proxies.clone();
+ if generation.as_ref().is_none_or(|old|!Arc::ptr_eq(old,&pm)){checks.abort_all();generation=Some(pm.clone());}
+ while checks.try_join_next().is_some(){}
+ if s.config.enabled && checks.is_empty(){
+ for name in pm.due_groups(s.config.active_target()){
+ let st=st.clone(); let pm=pm.clone();let url=s.config.test_url.clone();
+ checks.spawn(tls::ROOTS.scope(tls::root_store(),async move{
+ if pm.health_check_group(&name,&url).await.is_ok(){
+ let s=st.current.read().unwrap();
+ if Arc::ptr_eq(&pm,&s.proxies){st.telemetry.recheck_routes(&s.rules,&pm,&s.config.mixed);}
+ }
+ }));
+ }
+ }
+ }
+ })));
+ Ok(EngineHandle(Arc::new(Inner{state,tasks:Mutex::new(tasks),upstream:b.upstream,roots:b.roots,timer})))
+ }
+}
+impl EngineBuilder{
+ pub fn upstream(mut self,addr:SocketAddr)->Self{self.upstream=addr;self}
+ pub fn resources(mut self,r:&dyn ResourceProvider)->Self{self.slots=r.slots();self}
+ pub fn devices(mut self,d:Arc<dyn DeviceResolver>)->Self{self.devices=d;self}
+ pub fn reporter(mut self,r:Arc<dyn HostReporter>)->Self{self.reporter=r;self}
+ pub fn ca_pem(mut self,pem:&[u8])->Result<Self>{self.roots=tls::roots(pem)?;Ok(self)}
+ pub fn build(mut self)->Result<Engine>{
+ if self.slots==0||self.slots>Semaphore::MAX_PERMITS{return Err("连接槽位无效".into())}
+ let snapshot=prepare(std::mem::take(&mut self.cfg),self.upstream)?;
+ Ok(Engine(self,snapshot))
+ }
+}
+fn prepare(cfg:Config,upstream:SocketAddr)->Result<Snapshot>{
+ cfg.validate()?;
+ let mut providers=HashMap::new();
+ for p in &cfg.rules.providers{
+ if let Some(text)=cfg.local_providers.get(&p.name){providers.insert(p.name.clone(),parse_rule_provider(&p.behavior,text));}
+ }
+ Ok(Snapshot{rules:Arc::new(RuleEngine::compile(&cfg,providers)),proxies:Arc::new(ProxyManager::build(&cfg,upstream)?),config:cfg})
+}
+impl Config{
+ pub fn validate(&self)->Result<()>{
+ let mut addresses=std::collections::HashSet::new();
+ for &(kind,addr) in &self.listeners{
+ if kind==Listener::Redirect && !cfg!(all(target_os="linux",feature="redirect")){return Err("REDIRECT 需要 Linux 和 redirect feature".into())}
+ if kind==Listener::Dns && !cfg!(feature="dns"){return Err("需要 dns feature".into())}
+ if addr.port()==0||!addresses.insert(addr)||Some(addr)==self.controller{return Err(format!("监听地址无效或重复 {addr}"))}
+ }
+ Ok(())
+ }
+}
+struct Bound{tcp:TcpListener,#[cfg(feature="dns")]udp:Option<tokio::net::UdpSocket>}
+async fn bind(key:Key)->Result<Bound>{
+ let addr=key.1;
+ let error=|e|format!("监听 {addr} 失败: {e}");
+ let tcp=TcpListener::bind(addr).await.map_err(error)?;
+ #[cfg(feature="dns")]
+ let udp=if key.0==Listener::Dns{Some(tokio::net::UdpSocket::bind(addr).await.map_err(error)?)}else{None};
+ Ok(Bound{tcp,#[cfg(feature="dns")]udp})
+}
+fn serve(key:Key,s:Bound,state:Arc<State>,roots:Arc<rustls::RootCertStore>)->Service{
+ let (tx,rx)=health::channel();
+ let probes=vec![tx];
+ #[cfg(feature="dns")] let mut probes=probes;
+ #[cfg(feature="dns")]
+ let dns_rx=(key.0==Listener::Dns).then(||{let (tx,rx)=health::channel();probes.push(tx);rx});
+ let job=Job(tokio::spawn(tls::ROOTS.scope(roots,async move{
+ let res=match key.0{
+ #[cfg(feature="dns")]
+ Listener::Dns=>crate::dns::run_dns_servers(s.udp.unwrap(),s.tcp,state.dns.clone(),rx,dns_rx.unwrap()).await,
+ #[cfg(all(target_os="linux",feature="redirect"))]
+ Listener::Redirect=>inbound::run_redirect_server(s.tcp,state.clone(),rx).await,
+ _=>inbound::run_mixed_server(s.tcp,key.0,state.clone(),rx).await
+ };
+ if let Err(e)=res{state.telemetry.log("错误","监听",&e.to_string())}
+ })));
+ Service{job,probes}
+}
+impl EngineHandle{
+ pub fn config(&self)->Config{self.0.state.current.read().unwrap().config.clone()}
+ pub fn telemetry(&self)->&Telemetry{&self.0.state.telemetry}
+ pub fn proxies(&self)->Arc<ProxyManager>{self.0.state.current.read().unwrap().proxies.clone()}
+ pub fn select_proxy(&self,group:&str,name:&str)->Result<usize>{
+ let s=self.0.state.current.read().unwrap();
+ s.proxies.select_in_group(group,name)?;
+ Ok(self.telemetry().recheck_routes(&s.rules,&s.proxies,&s.config.mixed))
+ }
+ pub async fn healthy(&self)->bool{
+ let tasks=self.0.tasks.lock().await;
+ if self.0.timer.0.is_finished(){return false}
+ for t in tasks.values(){for p in &t.probes{if !health::alive(p).await{return false}}}
+ true
+ }
+ pub async fn shutdown(&self){
+ let mut tasks=self.0.tasks.lock().await;
+ self.0.state.stop.send_replace(true);
+ self.0.timer.0.abort();
+ for (_,mut service) in tasks.drain(){service.job.0.abort();let _=(&mut service.job.0).await;}
+ self.telemetry().disconnect_all();
+ }
+}
+
+impl EngineHandle{
+ pub async fn reload(&self,cfg:Config)->Result<usize>{
+ let mut tasks=self.0.tasks.lock().await;
+ let st=&self.0.state;
+ if *st.stop.borrow(){return Err("引擎已关闭".into())}
+ let next=prepare(cfg,self.0.upstream)?;
+ let mut pending=Vec::new();
+ for &k in &next.config.listeners{if !tasks.contains_key(&k){pending.push((k,bind(k).await?))}}
+ let mut old=st.current.write().unwrap();
+ next.proxies.inherit_runtime(&old.proxies);
+ for (n,v) in old.proxies.get_latencies(){if next.proxies.outbounds.contains_key(&n){next.proxies.record_latency(&n,v)}}
+ #[cfg(feature="dns")]
+ st.dns.update(next.config.dns.clone(),next.rules.clone());
+ tasks.retain(|k,_|next.config.listeners.contains(k));
+ *old=next;
+ self.telemetry().set_enabled(old.config.enabled);
+ let count=self.telemetry().recheck_routes(&old.rules,&old.proxies,&old.config.mixed);
+ for (k,s) in pending{tasks.insert(k,serve(k,s,st.clone(),self.0.roots.clone()));}
+ Ok(count)
+ }
+}

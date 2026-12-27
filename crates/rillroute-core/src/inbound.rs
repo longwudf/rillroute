@@ -1,4 +1,4 @@
-use crate::config::MixedConfig;
+use crate::config::{MixedConfig,Listener};
 
 use crate::netutil::{PrefixedStream,is_public_ip, TargetAddr};
 use crate::state::State;
@@ -32,7 +32,8 @@ pub async fn run_redirect_server(listener: TcpListener, state: Arc<State>, mut p
         };
         crate::tls::spawn(async move {
             let _permit = permit;
-            let _ = handle_redirect_conn(stream, peer, st).await;
+            let mut stop=st.stop.subscribe();
+ if !*stop.borrow(){tokio::select!{_=stop.changed()=>{},_=handle_redirect_conn(stream,peer,st)=>{}}}
         });
     }
 }
@@ -149,14 +150,14 @@ async fn redirect_to(
 pub use redirect::run_redirect_server;
 /// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
 pub async fn run_mixed_server(
-    listen_addr: SocketAddr,
+    listener:TcpListener,kind:Listener,
     state: Arc<State>,
-    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut probe:crate::health::Inbox,
 ) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+
     loop {
         tokio::select! {
-            _ = &mut stop_rx => break,
+            Some(ack)=probe.recv()=>{let _=ack.send(());},
             res = listener.accept() => {
                 let (stream, peer) = match res {
                     Ok(v) => v,
@@ -180,12 +181,12 @@ pub async fn run_mixed_server(
                 };
                 crate::tls::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_mixed_conn(stream, peer, st, mixed_cfg).await;
+                    let mut stop=st.stop.subscribe();
+ if !*stop.borrow(){tokio::select!{_=stop.changed()=>{},_=handle_mixed_conn(stream,peer,st,mixed_cfg,kind)=>{}}}
                 });
             }
         }
     }
-    Ok(())
 }
 
 fn verify_mixed_auth(cfg: &MixedConfig, user: &str, pass: &str) -> bool {
@@ -199,7 +200,7 @@ async fn handle_mixed_conn(
     mut client: TcpStream,
     peer: SocketAddr,
     state: Arc<State>,
-    mixed_cfg: MixedConfig,
+    mixed_cfg: MixedConfig,kind:Listener,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let mut first = [0u8; 1];
@@ -207,6 +208,7 @@ async fn handle_mixed_conn(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed peek timeout"))??;
 
+    if (first[0]==5 && kind==Listener::Http)||(first[0]!=5 && kind==Listener::Socks){return Ok(())}
     if first[0] == 0x05 {
         handle_socks5(client, peer, state, mixed_cfg).await
     } else {

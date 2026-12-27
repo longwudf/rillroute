@@ -519,6 +519,18 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+ #[serde(skip)]
+ pub listeners:Vec<(Listener,std::net::SocketAddr)>,
+ #[serde(skip)]
+ pub controller:Option<std::net::SocketAddr>,
+ #[serde(skip)]
+ pub standard:bool,
+ #[serde(skip)]
+ pub auth:HashMap<String,String>,
+ #[serde(skip)]
+ pub local_providers:HashMap<String,String>,
+ #[serde(skip)]
+ pub log_level:String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -569,6 +581,7 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            listeners:Vec::new(),controller:None,standard:false,auth:HashMap::new(),local_providers:HashMap::new(),log_level:"info".into(),
             enabled: false,
             mode: RunMode::Rule,
             default_group: "PROXY".to_string(),
@@ -739,3 +752,6 @@ pub fn compute_skip_binding(source_id: &str, source_url: &str, node: &Node) -> S
     h.update(node.pin_endpoint().as_bytes());
     hex::encode(h.finalize())
 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub enum Listener{Mixed,Http,Socks,Dns,Redirect}

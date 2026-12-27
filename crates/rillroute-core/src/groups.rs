@@ -56,7 +56,7 @@ pub struct GroupRuntime {
 }
 
 impl ProxyManager {
-    pub fn build(cfg: &AppConfig, upstream_dns: SocketAddr) -> Self {
+    pub fn build(cfg: &AppConfig, upstream_dns: SocketAddr) -> Result<Self,String> {
         let mut outbounds: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
 
         // Built-in virtual outbounds
@@ -161,9 +161,7 @@ impl ProxyManager {
                 };
                 let mut named = node.clone();
                 named.name = key.clone();
-                if let Ok(ob) = build_outbound(named, ctx) {
-                    outbounds.insert(key, ob);
-                }
+                outbounds.insert(key,build_outbound(named,ctx)?);
             }
         }
 
@@ -175,7 +173,7 @@ impl ProxyManager {
                 .and_then(|names| names.get(relay_name))
                 .map(String::as_str)
                 .unwrap_or(relay_name);
-            let relay = outbounds.get(relay_key).cloned();
+            let relay = Some(outbounds.get(relay_key).cloned().ok_or_else(||format!("无效的 dialer-proxy: {relay_name}"))?);
             let ctx = DialContext {
                 upstream_dns,
                 family: node
@@ -188,9 +186,7 @@ impl ProxyManager {
             };
             let mut named = node.clone();
             named.name = key.clone();
-            if let Ok(ob) = build_outbound(named, ctx) {
-                outbounds.insert(key, ob);
-            }
+            outbounds.insert(key,build_outbound(named,ctx)?);
         }
 
         // Build Proxy Groups with dynamic include-all + filter + exclude-filter
@@ -279,14 +275,14 @@ impl ProxyManager {
             );
         }
 
-        Self {
+        Ok(Self {
             outbounds,
             groups,
             group_order,
             latencies: Arc::new(RwLock::new(HashMap::new())),
             probe_slots: Arc::new(Semaphore::new(4)),
             aliases,
-        }
+        })
     }
 
     pub fn node_key<'a>(&'a self, source: &str, name: &'a str) -> &'a str {
@@ -523,7 +519,7 @@ impl ProxyManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| "测速已停止")?;
-            tasks.spawn(async move {
+            tasks.spawn(crate::tls::ROOTS.scope(crate::tls::root_store(),async move {
                 let _slot = slot;
                 let ms = match tokio::time::timeout(
                     Duration::from_secs(10),
@@ -535,7 +531,7 @@ impl ProxyManager {
                     _ => -1,
                 };
                 (name, ms)
-            });
+            }));
             if tasks.len() >= 4 {
                 let (name, ms) = tasks
                     .join_next()

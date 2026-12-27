@@ -213,6 +213,7 @@ pub struct RouteDecision {
 
 #[derive(Clone)]
 pub struct RuleEngine {
+ pub standard:bool,
     pub(crate) enabled: bool,
     pub mode: RunMode,
     pub default_group: String,
@@ -324,7 +325,7 @@ impl RuleEngine {
             .filter_map(|s| IpNet::parse(s))
             .collect();
         Self {
-            enabled: cfg.enabled,
+            standard:cfg.standard,enabled: cfg.enabled,
             mode: cfg.mode,
             default_group: cfg.default_group.clone(),
             preset: cfg.rules.preset,
@@ -378,6 +379,13 @@ impl RuleEngine {
             };
         }
 
+        if self.standard {
+ if mode==RunMode::Global{return decision(&self.default_group,"GLOBAL")}
+ for rule in &self.custom_rules {
+ if rule.matches(&domain,dst_ip,dst_port,src_ip,src_mac,&self.providers){return decision(&rule.target,&rule.desc)}
+ }
+ return decision("DIRECT","DIRECT")
+ }
         // 2. Always protect reserved/private local hostnames & LAN IPs
         if !domain.is_empty() {
             if is_private_domain(&domain) {

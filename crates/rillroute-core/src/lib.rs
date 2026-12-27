@@ -16,3 +16,6 @@ pub mod telemetry;
 pub mod tls;
 pub mod transport;
 pub mod outbound;
+mod engine;
+pub use config::AppConfig as Config;
+pub use engine::{Engine,EngineBuilder,EngineHandle};
