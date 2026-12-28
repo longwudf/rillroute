@@ -10,7 +10,15 @@ chmod 755 "$tmp/x86_64-unknown-linux-musl"
 cd "$tmp"
 curl -fLsS --retry 3 -O https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-linux-amd64-musl.tar.gz
 curl -fLsS --retry 3 -o xray-25.zip https://github.com/XTLS/Xray-core/releases/download/v25.6.8/Xray-linux-64.zip
+curl -fLsS --retry 3 -o Xray-linux-64.zip https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip
 sha256sum -c "$root/peers.sha256"
 docker build -t rr-interop:local "$root"
+if command -v cygpath >/dev/null; then
+    root=$(cygpath -am "$root")
+    input=$(cygpath -am "$tmp")
+    export MSYS_NO_PATHCONV=1
+else
+    input=$tmp
+fi
 docker run --rm --network none --cap-add NET_ADMIN --tmpfs /lab:exec -w /lab \
-    -v "$tmp:/input:ro" -v "$root:/suite:ro" rr-interop:local python -u /suite/check.py
+    -v "$input:/input:ro" -v "$root:/suite:ro" rr-interop:local python -u /suite/check.py

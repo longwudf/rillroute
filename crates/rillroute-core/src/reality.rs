@@ -3,6 +3,8 @@
 //! 2. Browser ClientHello fingerprinting (`chrome`, `safari`, `ios`, `firefox`, `edge`, `random`)
 //! 3. Raw TCP direct-copy switching for `xtls-rprx-vision`.
 
+#![forbid(unsafe_code)]
+
 use crate::transport::BoxStream;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as AesNonce};
@@ -12,7 +14,9 @@ use bytes::{Buf, BytesMut};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use ml_kem::{kem::Decapsulate, EncodedSizeUser, KemCore, MlKem768};
 use rand::RngCore;
+use zeroize::Zeroizing;
 
 #[cfg(feature = "reality")]
 use sha2::Sha512;
@@ -31,6 +35,17 @@ const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
 const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const X25519_GROUP: u16 = 0x001d;
+const HYBRID_GROUP: u16 = 0x11ec;
+const HRR: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+fn trace(event: &str) {
+    if std::env::var_os("RILLROUTE_INTEROP_TRACE").is_some() {
+        eprintln!("RillRoute interop: {event}");
+    }
+}
 const MAX_TLS_PLAINTEXT: usize = 16384;
 
 /// Trait for outer TLS 1.3 streams that support XTLS Vision direct-copy switching.
@@ -163,12 +178,13 @@ struct TrafficCipher {
 fn traffic_cipher_has_drop_guard() {
     fn protected<T: zeroize::ZeroizeOnDrop>() {}
     protected::<TrafficCipher>();
+    protected::<<MlKem768 as KemCore>::DecapsulationKey>();
 }
 
 impl TrafficCipher {
     fn new(kind: CipherKind, hash: HashAlg, traffic_secret: &[u8]) -> Self {
         let key = hash.hkdf_expand_label(traffic_secret, b"key", &[], kind.key_len());
-        let iv_vec = hash.hkdf_expand_label(traffic_secret, b"iv", &[], 12);
+        let iv_vec = Zeroizing::new(hash.hkdf_expand_label(traffic_secret, b"iv", &[], 12));
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_vec);
         Self {
@@ -340,6 +356,7 @@ fn build_client_hello(
     client_random: &[u8; 32],
     session_id: &[u8; 32],
     x25519_pub: &[u8; 32],
+    kem_pub: &ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey>,
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(512);
     // legacy_version = TLS 1.2 (0x0303)
@@ -444,9 +461,9 @@ fn build_client_hello(
     // 3. supported_groups (0x000a)
     let mut groups = Vec::new();
     let g_list: Vec<u16> = if matches!(profile, BrowserProfile::Firefox) {
-        vec![X25519_GROUP]
+        vec![HYBRID_GROUP, X25519_GROUP]
     } else {
-        vec![g_group, X25519_GROUP]
+        vec![g_group, HYBRID_GROUP, X25519_GROUP]
     };
     groups.extend_from_slice(&((g_list.len() * 2) as u16).to_be_bytes());
     for g in g_list {
@@ -510,13 +527,17 @@ fn build_client_hello(
         push_ext(&mut exts, 0x002b, &sv);
     }
 
-    // 11. key_share (0x0033): X25519 (+ GREASE entry for Chrome/Safari)
+    // Keep hybrid first and reuse the ephemeral X25519 share for both groups.
     let mut ks_entries = Vec::new();
     if !matches!(profile, BrowserProfile::Firefox) {
         ks_entries.extend_from_slice(&g_group.to_be_bytes());
         ks_entries.extend_from_slice(&1u16.to_be_bytes());
         ks_entries.push(0x00);
     }
+    ks_entries.extend_from_slice(&HYBRID_GROUP.to_be_bytes());
+    ks_entries.extend_from_slice(&1216u16.to_be_bytes());
+    ks_entries.extend_from_slice(kem_pub);
+    ks_entries.extend_from_slice(x25519_pub);
     ks_entries.extend_from_slice(&X25519_GROUP.to_be_bytes());
     ks_entries.extend_from_slice(&32u16.to_be_bytes());
     ks_entries.extend_from_slice(x25519_pub);
@@ -610,7 +631,7 @@ fn seal_reality_session_id(
     eph_secret: &X25519Secret,
     server_pubkey: &[u8; 32],
     short_id: &[u8; 8],
-) -> io::Result<[u8; 32]> {
+) -> io::Result<Zeroizing<[u8; 32]>> {
     if hello_raw.len() < 71 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -620,13 +641,13 @@ fn seal_reality_session_id(
     // Zero out SessionId slot before using hello_raw as AAD (matches XTLS/REALITY)
     hello_raw[39..71].fill(0);
 
-    let shared = eph_secret.diffie_hellman(&X25519PublicKey::from(*server_pubkey));
+    let shared = Zeroizing::new(eph_secret.diffie_hellman(&X25519PublicKey::from(*server_pubkey)));
     if !shared.was_contributory() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut auth_key = [0u8; 32];
+    let mut auth_key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(Some(&client_random[..20]), shared.as_bytes())
-        .expand(b"REALITY", &mut auth_key)
+        .expand(b"REALITY", &mut *auth_key)
         .map_err(|_| io::Error::other("REALITY HKDF failed"))?;
 
     let now_ts = SystemTime::now()
@@ -641,7 +662,7 @@ fn seal_reality_session_id(
     pt[4..8].copy_from_slice(&now_ts.to_be_bytes());
     pt[8..16].copy_from_slice(short_id);
 
-    let cipher = Aes256Gcm::new_from_slice(&auth_key).expect("aes256");
+    let cipher = Aes256Gcm::new_from_slice(&*auth_key).expect("aes256");
     let nonce = AesNonce::from_slice(&client_random[20..32]);
     let mut sealed = pt.to_vec();
     let tag = cipher
@@ -670,13 +691,14 @@ async fn read_tls_record<S: AsyncRead + Unpin>(
     Ok((rtype, hdr, payload))
 }
 
-struct ParsedServerHello {
+struct ParsedServerHello<'a> {
+    ciphertext: Option<&'a ml_kem::Ciphertext<MlKem768>>,
     cipher_suite: u16,
     server_x25519_pub: [u8; 32],
     is_tls13: bool,
 }
 
-fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello> {
+fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello<'_>> {
     if hs_msg.len() < 42 || hs_msg[0] != 0x02 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -684,6 +706,15 @@ fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello> {
         ));
     }
     let body = &hs_msg[4..];
+    if u32::from_be_bytes([0, hs_msg[1], hs_msg[2], hs_msg[3]]) as usize != body.len() {
+        return Err(invalid());
+    }
+    if body[2..34] == HRR {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TLS HelloRetryRequest is not supported",
+        ));
+    }
     // legacy_version(2) + random(32) + session_id_len(1)
     if body[..2] != [3, 3] || body[34] != 32 {
         return Err(invalid());
@@ -700,6 +731,7 @@ fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello> {
     pos += 3; // cipher_suite(2) + compression(1)
     let mut is_tls13 = false;
     let mut server_pub: Option<[u8; 32]> = None;
+    let mut ciphertext = None;
 
     if pos + 2 <= body.len() {
         let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
@@ -718,14 +750,21 @@ fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello> {
             let edata = &body[pos..pos + elen];
             if etype == 0x002b && edata == [3, 4] && !is_tls13 {
                 is_tls13 = true;
-            } else if etype == 0x0033 && elen == 36 && server_pub.is_none() {
+            } else if etype == 0x0033 && elen >= 4 && server_pub.is_none() {
                 let grp = u16::from_be_bytes([edata[0], edata[1]]);
                 let klen = u16::from_be_bytes([edata[2], edata[3]]) as usize;
-                if grp == X25519_GROUP && klen == 32 && 4 + klen <= elen {
-                    let mut pk = [0u8; 32];
-                    pk.copy_from_slice(&edata[4..36]);
-                    server_pub = Some(pk);
+                if elen != klen + 4 {
+                    return Err(invalid());
                 }
+                let key = match (grp, klen) {
+                    (X25519_GROUP, 32) => &edata[4..],
+                    (HYBRID_GROUP, 1120) => {
+                        ciphertext = Some((&edata[4..1092]).try_into().map_err(|_| invalid())?);
+                        &edata[1092..]
+                    }
+                    _ => return Err(invalid()),
+                };
+                server_pub = Some(key.try_into().map_err(|_| invalid())?);
             } else {
                 return Err(invalid());
             }
@@ -740,17 +779,38 @@ fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello> {
         io::Error::new(
             io::ErrorKind::Unsupported,
             if is_tls13 {
-                "ServerHello missing X25519 key_share"
+                "ServerHello missing key_share"
             } else {
                 "server negotiated TLS 1.2 (not TLS 1.3)"
             },
         )
     })?;
     Ok(ParsedServerHello {
+        ciphertext,
         cipher_suite,
         server_x25519_pub,
         is_tls13,
     })
+}
+
+fn shared_secret(
+    sh: &ParsedServerHello<'_>,
+    eph: &X25519Secret,
+    dk: &<MlKem768 as KemCore>::DecapsulationKey,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let dh = Zeroizing::new(eph.diffie_hellman(&X25519PublicKey::from(sh.server_x25519_pub)));
+    if !dh.was_contributory() {
+        return Err(invalid());
+    }
+    let mut secret = Zeroizing::new(Vec::with_capacity(64));
+    if let Some(ct) = sh.ciphertext {
+        // ML-KEM implicit rejection yields a different secret. TLS authenticates it
+        // with the encrypted handshake and Finished, never a ciphertext oracle.
+        let kem = Zeroizing::new(dk.decapsulate(ct).map_err(|_| invalid())?);
+        secret.extend_from_slice(&kem);
+    }
+    secret.extend_from_slice(dh.as_bytes());
+    Ok(secret)
 }
 
 fn parse_certificate_msg(body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
@@ -836,10 +896,12 @@ pub struct CustomTlsStream {
 #[cfg(feature = "vision")]
 impl DirectCopyStream for CustomTlsStream {
     fn switch_to_direct_read(&mut self) {
+        trace("vision read direct");
         self.read_direct = true;
     }
 
     fn switch_to_direct_write(&mut self) {
+        trace("vision write direct");
         self.write_direct = true;
     }
 }
@@ -1126,8 +1188,10 @@ pub(crate) async fn connect(
     rand::thread_rng().fill_bytes(&mut client_random);
     rand::thread_rng().fill_bytes(&mut session_id);
 
-    let eph_secret = X25519Secret::random_from_rng(rand::thread_rng());
-    let eph_pub = X25519PublicKey::from(&eph_secret);
+    // ml-kem's zeroize feature implements ZeroizeOnDrop for its private key.
+    let (dk, ek) = MlKem768::generate(&mut rand::thread_rng());
+    let eph_secret = Zeroizing::new(X25519Secret::random_from_rng(rand::thread_rng()));
+    let eph_pub = X25519PublicKey::from(&*eph_secret);
 
     let ch_msg = build_client_hello(
         profile,
@@ -1136,6 +1200,7 @@ pub(crate) async fn connect(
         &client_random,
         &session_id,
         eph_pub.as_bytes(),
+        &ek.as_bytes(),
     );
 
     #[cfg(feature = "reality")]
@@ -1213,21 +1278,21 @@ pub(crate) async fn connect(
     // RFC 8446 §7.1 TLS 1.3 Key Schedule
     let zeros = vec![0u8; hash_alg.len()];
     let empty_hash = hash_alg.digest(&[]);
-    let early_secret = hash_alg.hkdf_extract(&zeros, &zeros);
-    let derived1 = hash_alg.derive_secret(&early_secret, b"derived", &empty_hash);
-    let ecdhe_shared = eph_secret.diffie_hellman(&X25519PublicKey::from(sh.server_x25519_pub));
-    if !ecdhe_shared.was_contributory() {
-        return Err(invalid());
-    }
-    let handshake_secret = hash_alg.hkdf_extract(&derived1, ecdhe_shared.as_bytes());
-
+    let early_secret = Zeroizing::new(hash_alg.hkdf_extract(&zeros, &zeros));
+    let derived1 = Zeroizing::new(hash_alg.derive_secret(&early_secret, b"derived", &empty_hash));
+    let shared = shared_secret(&sh, &eph_secret, &dk)?;
+    drop((dk, eph_secret));
+    let handshake_secret = Zeroizing::new(hash_alg.hkdf_extract(&derived1, &shared));
+    drop(shared);
     let mut transcript = Vec::with_capacity(ch_msg.len() + sh_msg.len() + 2048);
     transcript.extend_from_slice(&ch_msg);
     transcript.extend_from_slice(sh_msg);
     let ch_sh_hash = hash_alg.digest(&transcript);
 
-    let c_hs_secret = hash_alg.derive_secret(&handshake_secret, b"c hs traffic", &ch_sh_hash);
-    let s_hs_secret = hash_alg.derive_secret(&handshake_secret, b"s hs traffic", &ch_sh_hash);
+    let c_hs_secret =
+        Zeroizing::new(hash_alg.derive_secret(&handshake_secret, b"c hs traffic", &ch_sh_hash));
+    let s_hs_secret =
+        Zeroizing::new(hash_alg.derive_secret(&handshake_secret, b"s hs traffic", &ch_sh_hash));
 
     let mut hs_read = TrafficCipher::new(cipher_kind, hash_alg, &s_hs_secret);
     let mut hs_write = TrafficCipher::new(cipher_kind, hash_alg, &c_hs_secret);
@@ -1292,8 +1357,12 @@ pub(crate) async fn connect(
                 auth.is_some(),
             )?,
             _ => {
-                let key =
-                    hash_alg.hkdf_expand_label(&s_hs_secret, b"finished", &[], hash_alg.len());
+                let key = Zeroizing::new(hash_alg.hkdf_expand_label(
+                    &s_hs_secret,
+                    b"finished",
+                    &[],
+                    hash_alg.len(),
+                ));
                 let expected = hash_alg.hmac(&key, &hash_alg.digest(&transcript));
                 if body.len() != expected.len()
                     || body
@@ -1312,17 +1381,24 @@ pub(crate) async fn connect(
         }
         transcript.extend_from_slice(&msg);
     }
+    trace(if sh.ciphertext.is_some() {
+        "group 11ec"
+    } else {
+        "group 001d"
+    });
     // Derive Application Traffic Secrets
     let sf_hash = hash_alg.digest(&transcript);
-    let derived2 = hash_alg.derive_secret(&handshake_secret, b"derived", &empty_hash);
-    let master_secret = hash_alg.hkdf_extract(&derived2, &zeros);
+    let derived2 =
+        Zeroizing::new(hash_alg.derive_secret(&handshake_secret, b"derived", &empty_hash));
+    let master_secret = Zeroizing::new(hash_alg.hkdf_extract(&derived2, &zeros));
     let c_ap_secret =
         zeroize::Zeroizing::new(hash_alg.derive_secret(&master_secret, b"c ap traffic", &sf_hash));
     let s_ap_secret =
         zeroize::Zeroizing::new(hash_alg.derive_secret(&master_secret, b"s ap traffic", &sf_hash));
 
     // Send ChangeCipherSpec + encrypted Client Finished
-    let c_fin_key = hash_alg.hkdf_expand_label(&c_hs_secret, b"finished", &[], hash_alg.len());
+    let c_fin_key =
+        Zeroizing::new(hash_alg.hkdf_expand_label(&c_hs_secret, b"finished", &[], hash_alg.len()));
     let c_verify_data = hash_alg.hmac(&c_fin_key, &sf_hash);
     let mut c_fin_msg = Vec::with_capacity(4 + c_verify_data.len());
     c_fin_msg.push(0x14);
@@ -1386,6 +1462,7 @@ mod tests {
             &client_random,
             &dummy_sid,
             client_pub.as_bytes(),
+            &MlKem768::generate(&mut rand::thread_rng()).1.as_bytes(),
         );
         // Verify SessionId offset is strictly 39..71 (byte 38 = len 32)
         assert_eq!(ch[0], 0x01);
@@ -1409,7 +1486,7 @@ mod tests {
         Hkdf::<Sha256>::new(Some(&client_random[..20]), shared.as_bytes())
             .expand(b"REALITY", &mut srv_auth)
             .unwrap();
-        assert_eq!(client_auth, srv_auth);
+        assert_eq!(*client_auth, srv_auth);
 
         let cipher = Aes256Gcm::new_from_slice(&srv_auth).unwrap();
         let mut pt = sealed[..16].to_vec();
@@ -1492,5 +1569,110 @@ async fn key_updates() {
             client.drain_encrypted_records().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         )
+    }
+}
+
+#[cfg(test)]
+mod negotiation {
+    use super::*;
+    use ml_kem::kem::Encapsulate;
+
+    fn server(group: u16, key: &[u8]) -> Vec<u8> {
+        let mut msg = vec![0; 74];
+        msg[0] = 2;
+        msg[4..6].copy_from_slice(&[3, 3]);
+        msg[38] = 32;
+        msg[71..73].copy_from_slice(&TLS_AES_128_GCM_SHA256.to_be_bytes());
+        let mut extensions = vec![0, 43, 0, 2, 3, 4, 0, 51];
+        extensions.extend_from_slice(&((key.len() + 4) as u16).to_be_bytes());
+        extensions.extend_from_slice(&group.to_be_bytes());
+        extensions.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(key);
+        msg.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        msg.extend(extensions);
+        let size = msg.len() - 4;
+        msg[1..4].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
+        msg
+    }
+
+    #[test]
+    fn shares_and_authenticated_records() {
+        let mut rng = rand::thread_rng();
+        let (dk, ek) = MlKem768::generate(&mut rng);
+        let client = X25519Secret::random_from_rng(&mut rng);
+        let peer = X25519Secret::random_from_rng(&mut rng);
+        let peer_pk = X25519PublicKey::from(&peer);
+        let pk = X25519PublicKey::from(&client);
+        let dh = peer.diffie_hellman(&pk);
+        for profile in ["chrome", "edge", "firefox", "safari", "ios"] {
+            let ch = build_client_hello(
+                BrowserProfile::from_name(Some(profile)),
+                "origin.example",
+                &[],
+                &[1; 32],
+                &[2; 32],
+                pk.as_bytes(),
+                &ek.as_bytes(),
+            );
+            let start = ch
+                .windows(4)
+                .position(|s| s == [0x11, 0xec, 4, 192])
+                .unwrap()
+                + 4;
+            assert!(ch[..start].windows(4).any(|s| s == [0x11, 0xec, 0, 29]));
+            assert_eq!(&ch[start..start + 1184], ek.as_bytes().as_slice());
+            assert_eq!(&ch[start + 1184..start + 1216], pk.as_bytes());
+            assert_eq!(&ch[start + 1216..start + 1220], &[0, 29, 0, 32]);
+            assert_eq!(&ch[start + 1220..start + 1252], pk.as_bytes());
+        }
+        let classic = server(X25519_GROUP, peer_pk.as_bytes());
+        let sh = parse_server_hello(&classic).unwrap();
+        assert_eq!(
+            shared_secret(&sh, &client, &dk).unwrap().as_slice(),
+            dh.as_bytes()
+        );
+        let (ct, kem) = ek.encapsulate(&mut rng).unwrap();
+        let mut share = ct.to_vec();
+        share.extend_from_slice(peer_pk.as_bytes());
+        let hybrid = server(HYBRID_GROUP, &share);
+        let expected = [kem.as_slice(), dh.as_bytes()].concat();
+        let derive = |hello: &[u8]| {
+            let sh = parse_server_hello(hello).unwrap();
+            let secret = shared_secret(&sh, &client, &dk).unwrap();
+            HashAlg::Sha256.hkdf_extract(&[0; 32], &secret)
+        };
+        let secret = derive(&hybrid);
+        assert_eq!(secret, HashAlg::Sha256.hkdf_extract(&[0; 32], &expected));
+        let cipher = |key: &[u8]| TrafficCipher::new(CipherKind::Aes128Gcm, HashAlg::Sha256, key);
+        let mut tx = cipher(&secret);
+        let mut rx = cipher(&secret);
+        share[0] ^= 1;
+        let mut wrong = cipher(&derive(&server(HYBRID_GROUP, &share)));
+        for _ in 0..2 {
+            let record = tx.encrypt_record(23, b"echo").unwrap();
+            let header = record[..5].try_into().unwrap();
+            assert!(wrong.decrypt_record(header, &record[5..]).is_err());
+            assert_eq!(rx.decrypt_record(header, &record[5..]).unwrap().1, b"echo");
+            tx.rotate();
+            rx.rotate();
+        }
+        for (group, n) in [
+            (HYBRID_GROUP, 1119),
+            (HYBRID_GROUP, 1121),
+            (0xffff, 32),
+            (X25519_GROUP, 31),
+            (X25519_GROUP, 33),
+        ] {
+            assert!(parse_server_hello(&server(group, &vec![0; n])).is_err());
+        }
+        for (group, n) in [(HYBRID_GROUP, 1120), (X25519_GROUP, 32)] {
+            let mut msg = server(group, &vec![0; n]);
+            assert!(shared_secret(&parse_server_hello(&msg).unwrap(), &client, &dk).is_err());
+            msg[6..38].copy_from_slice(&HRR);
+            assert_eq!(
+                parse_server_hello(&msg).err().unwrap().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 }

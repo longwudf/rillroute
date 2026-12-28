@@ -51,7 +51,17 @@ rules:
 
 client-fingerprint 在以上 REALITY 或 Vision 路径上控制一组有限模板，默认 chrome。edge 共用 chrome 模板，ios 共用 safari 模板，另有 firefox。random 和 randomized 每次握手从三套模板中选一套。主要区别是密码套件排序、GREASE 与部分扩展。ALPN 由节点 alpn 配置决定。普通 VLESS 继续使用原有传输层。
 
-该实现没有完整 uTLS、浏览器版本级扩展排列、混合后量子密钥交换或浏览器行为模拟。无法保证 JA3 或 JA4 与特定浏览器相同。外层只实现 X25519 与完整 TLS 1.3 握手，支持握手后的 KeyUpdate。收到更新请求时，用旧写密钥发送确认，再轮换写密钥。读写方向独立重置序列号并清除旧密钥。Vision 切换直通后，内层 TLS 由通信双方处理。外层不支持会话恢复和 HelloRetryRequest。请勿把 client-fingerprint 与用于证书固定的 fingerprint 混用。
+该实现没有完整 uTLS、浏览器版本级扩展排列或浏览器行为模拟。无法保证 JA3 或 JA4 与特定浏览器相同。外层实现 X25519 与 X25519MLKEM768 两种 TLS 1.3 完整握手，支持握手后的 KeyUpdate。收到更新请求时，用旧写密钥发送确认，再轮换写密钥。读写方向独立重置序列号并清除旧密钥。Vision 切换直通后，内层 TLS 由通信双方处理。外层不支持会话恢复和 HelloRetryRequest。请勿把 client-fingerprint 与用于证书固定的 fingerprint 混用。
+
+## 双群组协商与直通
+
+v0.6.0 中，启用 reality 或 vision 才会编译 ML-KEM。Chrome、Edge、Firefox、Safari、iOS 模板均先提供 X25519MLKEM768（0x11ec），再提供 X25519（0x001d）。同一 ClientHello 中的两个份额复用该次连接的临时 X25519 公钥。混合份额包含 1184 字节 ML-KEM 封装公钥和 32 字节 X25519 公钥。REALITY 认证仍使用配置中的静态 X25519 公钥，无需修改 YAML。
+
+RillRoute 在 REALITY 模块禁止 unsafe 代码。密钥交换复用纯 Rust 的 ml-kem 0.2.3，启用 zeroize。解封装私钥由库自身的析构实现清理，客户端用 Zeroizing 管理共享秘密。第三方库内部包含 unsafe 实现，未对整个依赖树作无 unsafe 承诺。
+
+服务端选择混合组时，客户端验证 1088 字节密文和 32 字节 X25519 公钥，将 ML-KEM 共享秘密放在 X25519 共享秘密之前送入 TLS 密钥派生。选择传统组时只使用 X25519。未知组、错误长度、非贡献性 X25519 结果会被拒绝。ML-KEM 对篡改密文执行隐式拒绝，后续 TLS 认证失败即终止连接。识别到 HelloRetryRequest 时明确返回 Unsupported，不进行自动重试、降级或绕过证书验证。
+
+隔离环境中，Xray-core 25.6.8 使用 0x001d，26.12.22 使用 0x11ec，均完成 Vision 内层 TLS 1.3 双向直通。切换后直接传递内层 TLS 字节，不再套用外层记录和 Vision 填充。这是用户态数据路径切换，不承诺 Linux splice 系统调用或零拷贝。参阅[互操作条件](interop.md)。
 
 ## 离线回归
 

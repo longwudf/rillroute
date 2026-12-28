@@ -1,3 +1,15 @@
+# RillRoute v0.6.0 体积和互操作
+
+在同一 Windows GNU 工具链下交叉编译 AArch64 Linux musl，使用锁定依赖、Release 和 xz -T1 -6。数据为本地构建，不同宿主的链接与压缩结果可能略有差异。
+
+| 构建 | ELF 字节 | XZ 字节 |
+| --- | ---: | ---: |
+| v0.5.0 默认 | 3573480 | 1895476 |
+| v0.6.0 默认 | 3573480 | 1895180 |
+| v0.6.0 全功能 | 3816808 | 2001204 |
+
+默认档 ELF 字节数保持不变。默认依赖图不含 ML-KEM、hybrid-array、SHA-3 和 Keccak。全功能档引入可选纯 Rust ML-KEM-768。未重测路由器 RSS。两个版本的真实 REALITY 对端各完成三轮内层 HTTPS 回显，每个方向合计 458785 字节正文，详见[互操作验证](interop.md)。
+
 # RillRoute v0.4.0 体积测量
 
 AArch64 Linux musl，锁定依赖的 Release 构建，压缩命令为 `xz -T1 -6`。两个 ELF 均无 PT_INTERP 和 DT_NEEDED。

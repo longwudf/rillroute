@@ -4,10 +4,10 @@
 
 RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端。单线程 Tokio 运行时配合连接配额、按需解码的域名规则和有界缓存，控制常驻开销。
 
-| v0.4.0 · AArch64 Linux musl | 默认路由器档 | 全功能档 |
+| v0.6.0 · AArch64 Linux musl 本地构建 | 默认路由器档 | 全功能档 |
 |---|---:|---:|
-| 静态 ELF | 3.391 MiB | 3.598 MiB |
-| XZ，单线程级别 6 | 1.801 MiB | 1.890 MiB |
+| 静态 ELF | 3.408 MiB | 3.640 MiB |
+| XZ，单线程级别 6 | 1.807 MiB | 1.908 MiB |
 
 - **精准断连**。切换策略或热重载时重算活动 TCP 与 UDP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
 - **智能选优**。支持 select、url-test、fallback、load-balance，自动测试共用四个并发槽位，并通过延迟容差降低频繁切换。
@@ -18,7 +18,11 @@ RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端�
 
 [下载多平台构建](https://github.com/longwudf/rillroute/releases) · [下游迁移与回滚指南](docs/migration.md)
 
-## v0.5.0 运维与部署
+## v0.6.0 混合握手与双向直通
+
+可选的 REALITY 和 Vision 支持在一次 TLS 1.3 握手中协商 X25519MLKEM768 或 X25519。默认路由器构建不包含 ML-KEM。隔离测试中，Xray-core 25.6.8 与 26.12.22 分别协商传统组与混合组，均通过 TCP、XUDP 和内层 TLS 1.3 双向直通验证。外层暂不支持 HelloRetryRequest。
+
+## 运维与部署
 
 HTTPS 规则集支持异步刷新、失败退避和 CLI 离线缓存。支持 systemd、OpenWrt procd 与非 root 容器。发布页提供三种架构的 ipk 和 APK v3 包。
 
@@ -53,7 +57,7 @@ v0.4.0 支持 Hysteria2 Salamander、REALITY 密钥更新、DNS over TLS、缓�
 | controller-ws | 实时流量、连接、内存和日志订阅 |
 | udp | SOCKS5 关联、按内存分档的会话表和 UDP 出站 |
 | tproxy | 可选 Linux IPv4/IPv6 透明 TCP 与 UDP 入站 |
-| reality | VLESS REALITY 客户端、X25519 认证和可选 ClientHello 模板 |
+| reality | VLESS REALITY 客户端、X25519 认证、双群组协商和可选 ClientHello 模板 |
 | wireguard | 可选双栈 WireGuard TCP/UDP 出站，支持隧道内 DNS |
 | tun | 可选 Linux 原生 TUN 与宿主 IP 设备注入，支持 Fake-IP 和 DNS 劫持 |
 | vision | VLESS XTLS-Vision 流控和内层 TLS 直通，与 udp 组合支持 XUDP |

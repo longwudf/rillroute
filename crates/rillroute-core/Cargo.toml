@@ -10,8 +10,8 @@ description = "Ultra-light, zero-GC Rust proxy and routing engine"
 [features]
 wireguard = ["udp","dep:smoltcp"]
 tun = ["udp","dep:smoltcp","dep:libc"]
-reality = []
-vision = []
+reality = ["dep:ml-kem","dep:hybrid-array"]
+vision = ["dep:ml-kem","dep:hybrid-array"]
 tproxy = ["udp","dep:libc","dep:socket2"]
 default = []
 udp = []
@@ -22,6 +22,9 @@ quic = ["dep:quinn","dep:quinn-proto"]
 embedded-geosite = []
 
 [dependencies]
+# Enable automatic wiping of the KEM shared-key array.
+hybrid-array = { version = "0.2.3", optional = true, default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.2.3", optional = true, default-features = false, features = ["zeroize"] }
 smoltcp = {version="0.12",optional=true,default-features=false,features=["alloc","async","medium-ip","proto-ipv4","proto-ipv6","socket-tcp","socket-udp"]}
 tokio = { version = "1.55", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
