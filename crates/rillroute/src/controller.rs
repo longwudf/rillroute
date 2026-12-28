@@ -147,6 +147,7 @@ async fn dispatch(
                     Http => "port",
                     Socks => "socks-port",
                     Redirect => "redir-port",
+                    Tproxy => "tproxy-port",
                     Dns => continue,
                 };
                 v[k] = json!(a.port());

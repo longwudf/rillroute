@@ -65,7 +65,17 @@ pub(crate) async fn direct(
 pub(crate) async fn receive(s: &UdpSocket) -> io::Result<(Vec<u8>, SocketAddr)> {
     loop {
         s.readable().await?;
-        let mut buf = vec![0; 65536];
+        // MSG_PEEK preserves datagrams on Unix truncation and Winsock WSAEMSGSIZE.
+        thread_local! {static SCRATCH: std::cell::RefCell<[u8;MTU]>=const {std::cell::RefCell::new([0;MTU])};}
+        let size = match SCRATCH.with(|b| s.try_peek_from(&mut *b.borrow_mut())) {
+            Ok((n, _)) if n < MTU => n.max(1),
+            Ok(_) => 65536,
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(10040) => 65536,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        };
+        let mut buf = vec![0; size];
         match s.try_recv_from(&mut buf) {
             Ok((n, a)) => {
                 buf.truncate(n);
@@ -154,6 +164,7 @@ struct Entry {
 }
 pub(crate) struct Nat {
     cap: usize,
+    slots: Arc<Semaphore>,
     entries: Mutex<HashMap<Key, Entry>>,
     budget: Arc<Semaphore>,
     pool: Pool,
@@ -161,10 +172,19 @@ pub(crate) struct Nat {
 }
 pub(crate) enum ReturnPath {
     Socks(Arc<UdpSocket>),
+    #[cfg(all(target_os = "linux", feature = "tproxy"))]
+    Transparent,
 }
 impl ReturnPath {
     async fn reply(&self, key: &Key, data: &[u8]) -> io::Result<()> {
         match self {
+            #[cfg(all(target_os = "linux", feature = "tproxy"))]
+            Self::Transparent => {
+                let TargetAddr::Ip(addr) = key.original else {
+                    return Err(invalid());
+                };
+                crate::tproxy::reply(addr, key.client, data).await?;
+            }
             Self::Socks(sock) => {
                 sock.send_to(&socks_frame(&key.original, data), key.client)
                     .await?;
@@ -215,6 +235,7 @@ impl Nat {
         };
         Self {
             cap,
+            slots: Arc::new(Semaphore::new(cap)),
             entries: Mutex::new(HashMap::new()),
             budget: Arc::new(Semaphore::new(cap * MTU)),
             pool: Default::default(),
@@ -223,6 +244,10 @@ impl Nat {
     }
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
+    }
+    pub async fn drain(&self) {
+        self.clear();
+        drop(self.slots.acquire_many(self.cap as u32).await);
     }
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear()
@@ -295,6 +320,9 @@ impl Association {
         {
             return reject();
         }
+        let Ok(slot) = nat.slots.clone().try_acquire_owned() else {
+            return reject();
+        };
         let target = key.original.clone();
         #[cfg(feature = "dns")]
         let target = match target.ip() {
@@ -391,6 +419,7 @@ impl Association {
             t.failed.fetch_add(1,Ordering::Relaxed);t.log("错误","UDP",&format!("{}: {e}",out.name()));
             }}
             drop(guard);
+            drop(slot);
         });
     }
 }

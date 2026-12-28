@@ -16,6 +16,8 @@ mod state;
 pub mod sub;
 pub mod telemetry;
 pub mod tls;
+#[cfg(all(target_os = "linux", feature = "tproxy"))]
+mod tproxy;
 pub mod transport;
 #[cfg(feature = "udp")]
 pub mod udp;

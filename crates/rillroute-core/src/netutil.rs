@@ -190,7 +190,7 @@ pub fn normalize_mac(s: &str) -> Option<String> {
 }
 
 /// Linux IPv4 netfilter REDIRECT original destination (SO_ORIGINAL_DST = 80).
-#[cfg(all(target_os = "linux", feature = "redirect"))]
+#[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
 pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
     use std::os::unix::io::AsRawFd;
     #[repr(C)]

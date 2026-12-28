@@ -58,6 +58,7 @@ impl AppConfig {
                     | "socks-port"
                     | "port"
                     | "redir-port"
+                    | "tproxy-port"
                     | "allow-lan"
                     | "bind-address"
                     | "authentication"
@@ -225,6 +226,7 @@ impl AppConfig {
             ("port", Listener::Http),
             ("socks-port", Listener::Socks),
             ("redir-port", Listener::Redirect),
+            ("tproxy-port", Listener::Tproxy),
         ] {
             if let Some(x) = v.get(key) {
                 let port = x
@@ -235,7 +237,9 @@ impl AppConfig {
                     continue;
                 }
                 cfg.listeners.push((kind, SocketAddr::new(ip, port)));
-                if kind != Listener::Redirect {
+                if kind == Listener::Tproxy {
+                    cfg.udp = flag(&v, "udp", true)?;
+                } else if kind != Listener::Redirect {
                     cfg.mixed.enabled = true;
                     cfg.mixed.port = port;
                 }
@@ -433,4 +437,16 @@ pub(crate) fn validate(cfg: &AppConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn tproxy_gate() {
+    let cfg = crate::Config::from_yaml("tproxy-port: 7893\nrules: ['MATCH,DIRECT']");
+    if !cfg!(target_os = "linux") {
+        assert!(cfg.err().unwrap().contains("UnsupportedPlatform"))
+    } else if !cfg!(feature = "tproxy") {
+        assert!(cfg.err().unwrap().contains("FeatureDisabled"))
+    } else {
+        assert!(cfg.unwrap().udp)
+    }
 }

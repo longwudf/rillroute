@@ -114,6 +114,16 @@ async fn selective_udp() {
 #[cfg(feature = "dns")]
 #[tokio::test]
 async fn fake_ip_source_and_dns() {
+    mapped(false).await
+}
+#[cfg(all(feature = "dns", feature = "tproxy", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN and a local route for 198.18.0.0/16"]
+async fn transparent_fake_source() {
+    mapped(true).await
+}
+#[cfg(feature = "dns")]
+async fn mapped(transparent: bool) {
     let dns = local().await.local_addr().unwrap();
     let real = echo().await;
     let (h,a)=setup(&format!("dns:\n enable: true\n listen: {dns}\n enhanced-mode: fake-ip\nhosts:\n echo.example.org: 127.0.0.1\nrules:\n - DOMAIN,echo.example.org,DIRECT\n - MATCH,REJECT")).await;
@@ -152,8 +162,24 @@ async fn fake_ip_source_and_dns() {
     cfg.dns
         .hosts
         .insert("echo.example.org".into(), "127.0.0.1".into());
+    if transparent {
+        cfg.listeners
+            .push((rillroute_core::config::Listener::Tproxy, fake));
+    }
     h.reload(cfg).await.unwrap();
-    roundtrip(&s, fake, b"mapped").await;
+    if transparent {
+        let client = local().await;
+        client.send_to(b"mapped", fake).await.unwrap();
+        let mut buf = [0; 128];
+        let (n, src) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"mapped");
+        assert_eq!(src, fake);
+    } else {
+        roundtrip(&s, fake, b"mapped").await;
+    }
     assert!(h
         .telemetry()
         .snapshot_flows()

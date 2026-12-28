@@ -246,6 +246,17 @@ impl Config {
         if self.standard {
             crate::yaml::validate(self)?;
         }
+        if self.listeners.iter().any(|(k, _)| *k == Listener::Tproxy) {
+            if !cfg!(target_os = "linux") {
+                return Err("UnsupportedPlatform: tproxy requires Linux".into());
+            }
+            if !cfg!(feature = "tproxy") {
+                return Err("FeatureDisabled: tproxy".into());
+            }
+            if !self.udp {
+                return Err("tproxy-port requires udp".into());
+            }
+        }
         if self.udp && !cfg!(feature = "udp") {
             return Err("FeatureDisabled: udp".into());
         }
@@ -273,14 +284,22 @@ impl Config {
 }
 struct Bound {
     tcp: TcpListener,
-    #[cfg(feature = "dns")]
+    #[cfg(any(feature = "dns", all(target_os = "linux", feature = "tproxy")))]
     udp: Option<tokio::net::UdpSocket>,
 }
 async fn bind(key: Key) -> Result<Bound> {
     let addr = key.1;
     let error = |e| format!("监听 {addr} 失败: {e}");
+    #[cfg(all(target_os = "linux", feature = "tproxy"))]
+    if key.0 == Listener::Tproxy {
+        let (tcp, udp) = crate::tproxy::bind(addr).map_err(error)?;
+        return Ok(Bound {
+            tcp,
+            udp: Some(udp),
+        });
+    }
     let tcp = TcpListener::bind(addr).await.map_err(error)?;
-    #[cfg(feature = "dns")]
+    #[cfg(any(feature = "dns", all(target_os = "linux", feature = "tproxy")))]
     let udp = if key.0 == Listener::Dns {
         Some(tokio::net::UdpSocket::bind(addr).await.map_err(error)?)
     } else {
@@ -288,7 +307,7 @@ async fn bind(key: Key) -> Result<Bound> {
     };
     Ok(Bound {
         tcp,
-        #[cfg(feature = "dns")]
+        #[cfg(any(feature = "dns", all(target_os = "linux", feature = "tproxy")))]
         udp,
     })
 }
@@ -317,7 +336,14 @@ fn serve(key: Key, s: Bound, state: Arc<State>, roots: Arc<rustls::RootCertStore
                 .await
             }
             #[cfg(all(target_os = "linux", feature = "redirect"))]
-            Listener::Redirect => inbound::run_redirect_server(s.tcp, state.clone(), rx).await,
+            Listener::Redirect => {
+                inbound::run_redirect_server(s.tcp, state.clone(), rx, false).await
+            }
+            #[cfg(all(target_os = "linux", feature = "tproxy"))]
+            Listener::Tproxy => tokio::select! {
+            r=inbound::run_redirect_server(s.tcp,state.clone(),rx,true)=>r,
+            r=crate::tproxy::serve(s.udp.unwrap(),state.clone())=>r,
+            },
             _ => inbound::run_mixed_server(s.tcp, key.0, state.clone(), rx).await,
         };
         if let Err(e) = res {
@@ -386,6 +412,8 @@ impl EngineHandle {
             service.job.0.abort();
             let _ = (&mut service.job.0).await;
         }
+        #[cfg(feature = "udp")]
+        self.0.state.nat.drain().await;
         self.telemetry().disconnect_all();
         // Wait until every accepted connection has dropped its guard and permit.
         drop(self.0.state.slots.acquire_many(self.0.slots).await);

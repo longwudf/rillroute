@@ -780,6 +780,7 @@ pub enum Listener {
     Socks,
     Dns,
     Redirect,
+    Tproxy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

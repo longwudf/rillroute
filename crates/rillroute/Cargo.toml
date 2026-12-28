@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Ultra-light, zero-GC Rust proxy and routing engine"
 
 [features]
+tproxy = ["udp","rillroute-core/tproxy"]
 udp = ["rillroute-core/udp"]
 default = ["udp","yaml","dns","redirect","quic","embedded-geosite","controller"]
 controller = ["dep:serde_json","dep:subtle","dep:percent-encoding"]

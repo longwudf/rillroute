@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[cfg(all(target_os = "linux", feature = "redirect"))]
+#[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
 mod redirect {
     use super::*;
     use crate::{
@@ -25,6 +25,7 @@ mod redirect {
         listener: TcpListener,
         state: Arc<State>,
         mut probe: crate::health::Inbox,
+        transparent: bool,
     ) -> io::Result<()> {
         loop {
             let (stream, peer) = tokio::select! {
@@ -41,7 +42,7 @@ mod redirect {
                 let _permit = permit;
                 let mut stop = st.stop.subscribe();
                 if !*stop.borrow() {
-                    tokio::select! {_=stop.changed()=>{},_=handle_redirect_conn(stream,peer,st)=>{}}
+                    tokio::select! {_=stop.changed()=>{},_=handle_redirect_conn(stream,peer,st,transparent)=>{}}
                 }
             });
         }
@@ -51,9 +52,30 @@ mod redirect {
         client: TcpStream,
         peer: SocketAddr,
         state: Arc<State>,
+        transparent: bool,
     ) -> io::Result<()> {
         let _ = client.set_nodelay(true);
-        let orig = get_original_dst(&client)?;
+        let orig = if transparent {
+            let dst = client.local_addr()?;
+            if state
+                .current
+                .read()
+                .unwrap()
+                .config
+                .listeners
+                .iter()
+                .any(|(k, a)| {
+                    *k == Listener::Tproxy
+                        && a.port() == dst.port()
+                        && (a.ip().is_unspecified() || *a == dst)
+                })
+            {
+                return Ok(());
+            }
+            dst
+        } else {
+            get_original_dst(&client)?
+        };
         redirect_to(client, peer, orig, state).await
     }
 
@@ -167,7 +189,7 @@ mod redirect {
         .await
     }
 }
-#[cfg(all(target_os = "linux", feature = "redirect"))]
+#[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
 pub use redirect::run_redirect_server;
 /// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
 pub async fn run_mixed_server(
@@ -512,7 +534,7 @@ impl FlowRoute {
 }
 
 enum Protocol {
-    #[cfg(all(target_os = "linux", feature = "redirect"))]
+    #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
     Redirect(&'static str),
     Socks,
     Connect,
@@ -530,7 +552,7 @@ where
 {
     let target = route.target.clone();
     let via = match protocol {
-        #[cfg(all(target_os = "linux", feature = "redirect"))]
+        #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
         Protocol::Redirect(tag) => tag,
         Protocol::Socks => "SOCKS5 代理",
         Protocol::Connect => "HTTP CONNECT",
@@ -568,7 +590,10 @@ where
                 _ => {
                     state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
                     let error: &[u8] = match protocol {
-                        #[cfg(all(target_os = "linux", feature = "redirect"))]
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(feature = "redirect", feature = "tproxy")
+                        ))]
                         Protocol::Redirect(_) => return Ok(()),
                         Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
                         _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
@@ -577,7 +602,7 @@ where
                 }
             };
         match protocol {
-            #[cfg(all(target_os = "linux", feature = "redirect"))]
+            #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
             Protocol::Redirect(_) => {}
             Protocol::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
             Protocol::Connect => {
