@@ -17,7 +17,7 @@ default = []
 udp = []
 yaml = []
 dns = []
-redirect = []
+redirect = ["dep:libc"]
 quic = ["dep:quinn","dep:quinn-proto"]
 embedded-geosite = []
 

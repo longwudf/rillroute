@@ -51,7 +51,7 @@ rules:
 
 client-fingerprint 在以上 REALITY 或 Vision 路径上控制一组有限模板，默认 chrome。edge 共用 chrome 模板，ios 共用 safari 模板，另有 firefox。random 和 randomized 每次握手从三套模板中选一套。主要区别是密码套件排序、GREASE 与部分扩展。ALPN 由节点 alpn 配置决定。普通 VLESS 继续使用原有传输层。
 
-该实现没有完整 uTLS、浏览器版本级扩展排列、混合后量子密钥交换或浏览器行为模拟。无法保证 JA3 或 JA4 与特定浏览器相同。外层只实现 X25519 与完整 TLS 1.3 握手，不支持会话恢复、外层 HelloRetryRequest 或 KeyUpdate。请勿把 client-fingerprint 与用于证书固定的 fingerprint 混用。
+该实现没有完整 uTLS、浏览器版本级扩展排列、混合后量子密钥交换或浏览器行为模拟。无法保证 JA3 或 JA4 与特定浏览器相同。外层只实现 X25519 与完整 TLS 1.3 握手，支持握手后的 KeyUpdate。收到更新请求时，用旧写密钥发送确认，再轮换写密钥。读写方向独立重置序列号并清除旧密钥。Vision 切换直通后，内层 TLS 由通信双方处理。外层不支持会话恢复和 HelloRetryRequest。请勿把 client-fingerprint 与用于证书固定的 fingerprint 混用。
 
 ## 离线回归
 

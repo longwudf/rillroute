@@ -218,7 +218,16 @@ impl Telemetry {
             }
             let (outbound, chain, rule) =
                 flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
-            if outbound.name() == flow.node && !changed.contains(&flow.node) {
+            // Compare the physical relay suffix, independent of policy aliases.
+            let suffix = |v: &[String]| {
+                v.iter()
+                    .position(|s| s == &flow.node)
+                    .map_or(v.len(), |n| n + 1)
+            };
+            if outbound.name() == flow.node
+                && !changed.contains(&flow.node)
+                && chain[suffix(&chain)..] == flow.chain[suffix(&flow.chain)..]
+            {
                 // A different rule or group can still reach the same real exit.
                 flow.chain = chain;
                 flow.rule = rule;

@@ -49,6 +49,10 @@ fn authenticated_controller_reload() {
     };
     assert!(request("GET /version", "bad", "").starts_with("HTTP/1.1 401"));
     assert!(request("GET /version", "test", "").contains(r#""meta":true"#));
+    assert!(request("PUT /providers/rules/missing", "test", "").starts_with("HTTP/1.1 404"));
+    assert!(request("POST /cache/fakeip/flush", "bad", "").starts_with("HTTP/1.1 401"));
+    #[cfg(feature = "dns")]
+    assert!(request("POST /cache/fakeip/flush", "test", "").contains(r#""flushed":0"#));
     let preflight = |origin: &str, pna: bool| {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(s,"OPTIONS /version HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: {pna}\r\n\r\n").unwrap();

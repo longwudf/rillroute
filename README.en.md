@@ -2,14 +2,14 @@
 
 A lightweight Rust proxy and routing engine for embedded Linux, containers and desktop clients. A single-threaded Tokio runtime, bounded connections and lazy GeoSite decoding keep memory use predictable. The engine uses no garbage collector.
 
-On AArch64 Linux musl, v0.3.0 measures 3.338 MiB by default and 3.538 MiB with all features. XZ preset 6 reduces those files to 1.778 and 1.866 MiB respectively. These figures are the measured pre-Phase-4 baseline. WSL2 Linux musl with native TUN and kernel WireGuard measured 4.625 MiB RSS under 32 established light-load TCP flows (not a router benchmark or peak limit). See [measurements and limits](docs/benchmarks.md).
+On AArch64 Linux musl, v0.4.0 measures 3.391 MiB by default and 3.598 MiB with all features. XZ preset 6 reduces those files to 1.801 and 1.890 MiB respectively. In the earlier v0.3.0 memory test, WSL2 Linux musl with native TUN and kernel WireGuard measured 4.625 MiB RSS under 32 established light-load TCP flows (not a router benchmark or peak limit). See [measurements and limits](docs/benchmarks.md).
 
 ```sh
 cargo run --locked --release -p rillroute -- -t -f configs/minimal.yaml
 cargo run --locked --release -p rillroute -- -f configs/minimal.yaml
 ```
 
-The example binds a local HTTP and SOCKS5 TCP listener on port 7890. Starting with v0.3.1, non-transparent DIRECT TCP destinations and outbound delay probes require public IPs; transparent/TUN LAN routing remains supported. Controller WebSocket clients must answer Ping frames, and unsupported Hysteria2 obfuscation (including salamander) is rejected instead of silently ignored. Send SIGHUP on Unix or use the optional REST controller to reload the file. Existing flows stay connected when their outbound remains unchanged. Automatic groups share a four-probe budget and use latency tolerance to limit unnecessary switches.
+The example binds a local HTTP and SOCKS5 TCP listener on port 7890. Non-transparent DIRECT TCP destinations and outbound delay probes require public IPs; transparent/TUN LAN routing remains supported. Controller WebSocket clients must answer Ping frames, and unknown obfuscation types are rejected. Version 0.4.0 supports Hysteria2 Salamander, REALITY TLS 1.3 KeyUpdate, DNS over TLS and IPv6 REDIRECT on Linux. The controller can flush DNS and unpinned Fake-IP entries and refresh an individual HTTPS rule provider. Send SIGHUP on Unix or use the optional REST controller to reload the file. Existing flows stay connected when their outbound remains unchanged. Automatic groups share a four-probe budget and use latency tolerance to limit unnecessary switches.
 
 Set `udp: true` globally and on UDP-capable nodes. The controller supports authenticated streams for traffic, memory, logs and connections. Enable `tproxy` at build time for transparent IPv4 and IPv6 listeners on Linux.
 

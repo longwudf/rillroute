@@ -489,6 +489,52 @@ impl EngineHandle {
             .await?;
         self.publish(cfg, None).await
     }
+    #[cfg(feature = "dns")]
+    pub fn flush_fakeip(&self) -> (usize, usize) {
+        self.0.state.dns.flush_cache()
+    }
+
+    pub async fn refresh_rule_provider(&self, name: &str) -> Result<usize> {
+        let (mut cfg, pm) = {
+            let snap = self.0.state.current.read().unwrap();
+            (snap.config.clone(), snap.proxies.clone())
+        };
+        let p = cfg
+            .rules
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or("未知规则集")?;
+        if !p.url.starts_with("https://") {
+            return Err("仅支持已配置的 HTTPS 规则集".into());
+        }
+        let url = crate::sub::apply_github_proxy(&p.url, &cfg.github_proxy);
+        let opts = crate::config::DownloadOptions {
+            follow_https: true,
+            user_agent: cfg.global_ua.clone(),
+            ..Default::default()
+        };
+        let fetch = crate::sub::fetch_https(&url, &opts, self.0.upstream, None);
+        let (raw, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tls::ROOTS.scope(self.0.roots.clone(), fetch),
+        )
+        .await
+        .map_err(|_| "刷新超时")?
+        .map_err(|_| "规则集下载失败")?;
+        let text = String::from_utf8(raw).map_err(|_| "规则集编码无效")?;
+        cfg.local_providers.insert(name.to_owned(), text.into());
+        cfg.rules
+            .providers
+            .iter_mut()
+            .find(|p| p.name == name)
+            .unwrap()
+            .updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.publish(cfg, Some(&pm)).await
+    }
     async fn publish(&self, cfg: Config, expected: Option<&Arc<ProxyManager>>) -> Result<usize> {
         let mut tasks = self.0.tasks.lock().await;
         let st = &self.0.state;
@@ -496,7 +542,7 @@ impl EngineHandle {
             return Err("引擎已关闭".into());
         }
         if expected.is_some_and(|p| !Arc::ptr_eq(p, &self.proxies())) {
-            return Ok(0);
+            return Err("配置已变化，跳过过期刷新".into());
         }
         #[cfg(any(feature = "wireguard", feature = "tun"))]
         let cfg = {
@@ -523,12 +569,23 @@ impl EngineHandle {
                 before.insert(old.proxies.node_key(&src.id, &n.name), (src, n));
             }
         }
+        next.proxies.inherit_runtime(&old.proxies);
         let mut relays = Vec::new();
         for src in &next.config.sources {
             for n in &src.nodes {
                 let key = next.proxies.node_key(&src.id, &n.name);
                 if let Some(relay) = &n.dialer_proxy {
-                    relays.push((key, next.proxies.node_key(&src.id, relay)))
+                    let via = next.proxies.node_key(&src.id, relay);
+                    if next.proxies.groups.contains_key(via) || old.proxies.groups.contains_key(via)
+                    {
+                        let actual = next.proxies.resolve(via, "").0;
+                        if actual.name() != old.proxies.resolve(via, "").0.name() {
+                            changed.insert(key.to_owned());
+                        }
+                        relays.push((key, actual.name().to_owned()));
+                    } else {
+                        relays.push((key, via.to_owned()));
+                    }
                 }
                 if let Some(&(prev, node)) = before.get(key) {
                     if n != node
@@ -544,9 +601,9 @@ impl EngineHandle {
         }
         loop {
             let count = changed.len();
-            for &(name, via) in &relays {
+            for (name, via) in &relays {
                 if changed.contains(via) {
-                    changed.insert(name.into());
+                    changed.insert((*name).into());
                 }
             }
             if count == changed.len() {
@@ -571,7 +628,7 @@ impl EngineHandle {
             }
             next
         };
-        next.proxies.inherit_runtime(&old.proxies);
+
         for (n, v) in old.proxies.get_latencies() {
             if !changed.contains(&n) && next.proxies.outbounds.contains_key(&n) {
                 next.proxies.record_latency(&n, v)
@@ -775,6 +832,62 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_relay_reload() {
+        let mut cfg = Config {
+            groups: vec![crate::config::ProxyGroupConfig {
+                name: "relay".into(),
+                proxies: vec!["a".into(), "b".into()],
+                selected: Some("a".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.sources.push(SubscriptionSource {
+            id: "local".into(),
+            nodes: ["a", "b", "c", "d"]
+                .map(|n| Node {
+                    name: n.into(),
+                    kind: "http".into(),
+                    server: "example.org".into(),
+                    port: 443,
+                    dialer_proxy: match n {
+                        "c" => Some("relay".into()),
+                        "d" => Some("c".into()),
+                        _ => None,
+                    },
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        });
+        cfg.mixed.use_rules = false;
+        cfg.mixed.exit_target = "d".into();
+        let h = Engine::builder(cfg.clone())
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let route = FlowRoute::mixed(
+            &h.0.state,
+            TargetAddr::Domain("test.example".into(), 443),
+            "127.0.0.1:1234".parse().unwrap(),
+        );
+        let (_, chain) = h.proxies().resolve("d", "");
+        assert_eq!(chain, ["d", "a"]);
+        let (_, _, _, rx) =
+            h.telemetry()
+                .register_flow(route, chain, "d".into(), String::new(), String::new());
+        cfg.sources[0].nodes[1].port = 80;
+        assert_eq!(h.reload(cfg.clone()).await.unwrap(), 0);
+        cfg.groups[0].selected = Some("b".into());
+        assert_eq!(h.reload(cfg).await.unwrap(), 1);
+        rx.await.unwrap();
+        assert_eq!(h.proxies().resolve("d", "").1, ["d", "b"]);
+        h.shutdown().await;
     }
 
     #[tokio::test]

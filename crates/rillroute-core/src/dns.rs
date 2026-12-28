@@ -416,6 +416,15 @@ impl DnsServerState {
 
     async fn forward_spec(&self, spec: &str, req: &[u8]) -> io::Result<Vec<u8>> {
         let s = spec.trim();
+        if s.starts_with("tls://") {
+            let (host, port) = crate::netutil::dot_addr(s).ok_or(io::ErrorKind::InvalidInput)?;
+            return tokio::time::timeout(Duration::from_secs(8), async {
+                let (tcp, _) =
+                    dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
+                dot_exchange(tcp, host, req).await
+            })
+            .await?;
+        }
         if s.starts_with("https://") {
             return self.forward_doh(s, req).await;
         }
@@ -1079,5 +1088,94 @@ mod tests {
             assert_eq!(adjust_reply_ttls(&mut packet, age, cap), Some(ttl));
             assert_eq!(packet, build_aaaa_resp(q, ip, expected));
         }
+    }
+}
+
+async fn dot_exchange(tcp: TcpStream, host: &str, req: &[u8]) -> io::Result<Vec<u8>> {
+    if req.len() < 12 || req.len() > 65535 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut tls = wrap_tls(Box::new(tcp), host, &[], None, false).await?;
+    tls.write_u16(req.len() as u16).await?;
+    tls.write_all(req).await?;
+    tls.flush().await?;
+    let n = tls.read_u16().await? as usize;
+    if n < 12 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut reply = vec![0; n];
+    tls.read_exact(&mut reply).await?;
+    if reply[..2] != req[..2] || reply[2] & 128 == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(reply)
+}
+#[tokio::test]
+async fn dot_loopback() {
+    use crate::tls;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const CERT:&str="MIH/MIGyoAMCAQICAREwBQYDK2VwMBkxFzAVBgNVBAMMDm9yaWdpbi5leGFtcGxlMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTkwMTAxMDAwMDAwWjAZMRcwFQYDVQQDDA5vcmlnaW4uZXhhbXBsZTAqMAUGAytlcAMhAGa+fjMsekUzMr2dCn99sFX1xe8aBq2mbZizn7aBDEc6ox0wGzAZBgNVHREEEjAQgg5vcmlnaW4uZXhhbXBsZTAFBgMrZXADQQDQkRC4YZpAtmXvkznsVSBnXh3zYVr2JF6L8iQT1Kybc003HFD4Eel9CkVE3NYV4KIXILbgfj49m7FKLMU/MVMI";
+    const KEY: &str = "MC4CAQAwBQYDK2VwBCIEIAsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsL";
+    const SNI: &str = "origin.example";
+    fn server_config(cert: Vec<u8>) -> Arc<rustls::ServerConfig> {
+        let mut cfg = rustls::ServerConfig::builder_with_provider(tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.into()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(STANDARD.decode(KEY).unwrap()).into(),
+            )
+            .unwrap();
+        cfg.send_tls13_tickets = 0;
+        Arc::new(cfg)
+    }
+
+    let roots = tls::roots(
+        format!("-----BEGIN CERTIFICATE-----\n{CERT}\n-----END CERTIFICATE-----\n").as_bytes(),
+    )
+    .unwrap();
+    let (id, q) = crate::netutil::dns_request("example.org", 1).unwrap();
+    for mode in 0..4 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = l.accept().await.unwrap();
+        let task = tokio::spawn(async move {
+            if mode == 3 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                return;
+            }
+            let Ok(mut s) =
+                tokio_rustls::TlsAcceptor::from(server_config(STANDARD.decode(CERT).unwrap()))
+                    .accept(peer)
+                    .await
+            else {
+                return;
+            };
+            assert_eq!(s.get_ref().1.server_name(), Some(SNI));
+            let mut buf = vec![0; s.read_u16().await.unwrap() as usize];
+            s.read_exact(&mut buf).await.unwrap();
+            buf[2] |= 128;
+            if mode == 1 {
+                buf[0] ^= 1
+            }
+            s.write_u16(buf.len() as u16).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let res = tokio::time::timeout(
+            Duration::from_millis(if mode == 3 { 100 } else { 2000 }),
+            tls::ROOTS.scope(
+                roots.clone(),
+                dot_exchange(tcp, if mode == 2 { "bad.example" } else { SNI }, &q),
+            ),
+        )
+        .await;
+        match mode {
+            0 => assert_eq!(res.unwrap().unwrap()[..2], id.to_be_bytes()),
+            1 | 2 => assert!(res.unwrap().is_err()),
+            _ => assert!(res.is_err()),
+        }
+        task.abort();
     }
 }

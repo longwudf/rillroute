@@ -140,23 +140,91 @@ pub fn pick_hop_port(ports_spec: Option<&str>, default_port: u16) -> u16 {
     default_port
 }
 
-/// Salamander obfuscation XOR helper (BLAKE2b-256(psk || salt8)).
-#[allow(dead_code)]
-pub fn salamander_obfs(psk: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut salt = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let mut h = Blake2b256::new();
-    h.update(psk);
-    h.update(salt);
-    let key = h.finalize();
-    let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&salt);
-    for (i, &b) in payload.iter().enumerate() {
-        out.push(b ^ key[i % 32]);
+struct Salamander(Arc<dyn quinn::AsyncUdpSocket>, Vec<u8>);
+impl std::fmt::Debug for Salamander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Salamander")
     }
-    out
 }
-
+fn mask(psk: &[u8], wire: &mut [u8]) {
+    let (salt, body) = wire.split_at_mut(8);
+    let key = Blake2b256::new()
+        .chain_update(psk)
+        .chain_update(salt)
+        .finalize();
+    for (i, b) in body.iter_mut().enumerate() {
+        *b ^= key[i % 32]
+    }
+}
+impl quinn::AsyncUdpSocket for Salamander {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.0.clone().create_io_poller()
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
+    }
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
+    }
+    fn try_send(&self, t: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        let mut wire = vec![0; 8 + t.contents.len()];
+        rand::thread_rng().fill_bytes(&mut wire[..8]);
+        wire[8..].copy_from_slice(t.contents);
+        mask(&self.1, &mut wire);
+        self.0.try_send(&quinn::udp::Transmit {
+            contents: &wire,
+            segment_size: None,
+            ..*t
+        })
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // One logical datagram per slot. Decrypt before stripping the salt.
+        let n = std::task::ready!(self.0.poll_recv(cx, bufs, meta))?;
+        let mut count = 0;
+        for i in 0..n {
+            let len = meta[i].len;
+            let stride = meta[i].stride;
+            if stride <= 8 || len <= 8 || len > bufs[i].len() {
+                continue;
+            }
+            let mut plain = 0;
+            for start in (0..len).step_by(stride) {
+                let end = (start + stride).min(len);
+                if end - start <= 8 {
+                    break;
+                }
+                mask(&self.1, &mut bufs[i][start..end]);
+                bufs[i].copy_within(start + 8..end, plain);
+                plain += end - start - 8;
+            }
+            if count != i {
+                let (a, b) = bufs.split_at_mut(i);
+                if a[count].len() < plain {
+                    continue;
+                }
+                a[count][..plain].copy_from_slice(&b[0][..plain]);
+            }
+            meta[count] = meta[i];
+            meta[count].len = plain;
+            meta[count].stride = stride - 8;
+            count += 1;
+        }
+        if count == 0 {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(count))
+        }
+    }
+}
 async fn connect_quic_endpoint(
     node: &Node,
     ctx: &DialContext,
@@ -187,10 +255,20 @@ async fn connect_quic_endpoint(
     client_cfg.transport_config(Arc::new(tp));
 
     let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-    let mut endpoint = Endpoint::new(
+    let sock = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, std_sock)?;
+    let sock: Arc<dyn quinn::AsyncUdpSocket> = if node.kind == "hysteria2" {
+        if let Some(psk) = crate::sub::hy2_obfs(node).map_err(io::Error::other)? {
+            Arc::new(Salamander(sock, psk.as_bytes().to_vec()))
+        } else {
+            sock
+        }
+    } else {
+        sock
+    };
+    let mut endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::new(Arc::new(crate::quic_crypto::PureHmacKey::random())),
         None,
-        std_sock,
+        sock,
         Arc::new(quinn::TokioRuntime),
     )?;
     endpoint.set_default_client_config(client_cfg);
@@ -475,9 +553,7 @@ async fn read_hy2_tcp_response(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(
 
 impl Hysteria2Outbound {
     pub fn new(node: Node, ctx: DialContext) -> Result<Self, String> {
-        if node.obfs.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            return Err("Hysteria2 obfuscation is not supported".into());
-        }
+        crate::sub::hy2_obfs(&node)?;
         Ok(Self {
             node,
             ctx,
@@ -898,5 +974,49 @@ async fn quic_echo() {
             );
         }
         println!("{kind} {mode} ok");
+    }
+}
+
+#[tokio::test]
+async fn salamander_loopback() {
+    use quinn::{
+        udp::{RecvMeta, Transmit},
+        AsyncUdpSocket, Runtime,
+    };
+    let sock = || {
+        Salamander(
+            quinn::TokioRuntime
+                .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .unwrap(),
+            b"secret".to_vec(),
+        )
+    };
+    let (a, b, c) = (sock(), sock(), sock());
+    let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (src, dst) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+        let mut destination = dst.local_addr().unwrap();
+        destination.set_port(pick_hop_port(Some(&destination.port().to_string()), 0));
+        raw.send_to(&[1; 7], destination).await.unwrap();
+        src.try_send(&Transmit {
+            destination,
+            contents: &[42; 1200],
+            segment_size: None,
+            src_ip: None,
+            ecn: None,
+        })
+        .unwrap();
+        let mut buf = [0; 1500];
+        let mut m = [RecvMeta::default()];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                dst.poll_recv(cx, &mut [io::IoSliceMut::new(&mut buf)], &mut m)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(m[0].len, 1200);
+        assert_eq!(&buf[..1200], &[42; 1200]);
     }
 }

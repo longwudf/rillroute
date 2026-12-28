@@ -73,6 +73,12 @@ mod redirect {
         } else {
             get_original_dst(&client)?
         };
+        let peer = match peer {
+            SocketAddr::V6(v) if v.ip().to_ipv4_mapped().is_some() => {
+                SocketAddr::new(peer.ip().to_canonical(), peer.port())
+            }
+            _ => peer,
+        };
         redirect_to(client, peer, orig, false, state).await
     }
 }

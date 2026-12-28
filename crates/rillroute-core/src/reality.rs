@@ -150,6 +150,9 @@ impl CipherKind {
 struct TrafficCipher {
     #[zeroize(skip)]
     kind: CipherKind,
+    #[zeroize(skip)]
+    hash: HashAlg,
+    secret: Vec<u8>,
     key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
@@ -170,10 +173,23 @@ impl TrafficCipher {
         iv.copy_from_slice(&iv_vec);
         Self {
             kind,
+            hash,
+            secret: traffic_secret.to_vec(),
             key,
             iv,
             seq: 0,
         }
+    }
+
+    fn rotate(&mut self) {
+        let next = zeroize::Zeroizing::new(self.hash.hkdf_expand_label(
+            &self.secret,
+            b"traffic upd",
+            &[],
+            self.hash.len(),
+        ));
+        // Assignment drops and zeroizes the old secret, key and IV.
+        *self = Self::new(self.kind, self.hash, &next);
     }
 
     fn next_nonce(&mut self) -> io::Result<[u8; 12]> {
@@ -814,6 +830,7 @@ pub struct CustomTlsStream {
     read_plain: BytesMut,
     read_eof: bool,
     write_buf: BytesMut,
+    update_pending: bool,
 }
 
 #[cfg(feature = "vision")]
@@ -859,7 +876,39 @@ impl CustomTlsStream {
                             // we accidentally try to decrypt subsequent raw inner-TLS records!
                             return Ok(());
                         }
-                        0x16 if pt.first() == Some(&4) => continue, // NewSessionTicket
+                        0x16 if matches!(pt.first(), Some(4 | 24)) => {
+                            let mut rest = &pt[..];
+                            while !rest.is_empty() {
+                                if rest.len() < 4 {
+                                    return Err(invalid());
+                                }
+                                let len =
+                                    u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize;
+                                match rest[0] {
+                                    4 => rest = rest.get(4 + len..).ok_or_else(invalid)?,
+                                    24 => {
+                                        if len != 1 || rest.len() != 5 || rest[4] > 1 {
+                                            return Err(invalid());
+                                        }
+                                        self.read_cipher.rotate();
+                                        if rest[4] == 1 {
+                                            if self.write_direct {
+                                                return Err(invalid());
+                                            }
+                                            let reply = self
+                                                .write_cipher
+                                                .encrypt_record(22, &[24, 0, 0, 1, 0])?;
+                                            self.write_buf.extend_from_slice(&reply);
+                                            self.write_cipher.rotate();
+                                            self.update_pending = true;
+                                            return Ok(());
+                                        }
+                                        break;
+                                    }
+                                    _ => return Err(invalid()),
+                                }
+                            }
+                        }
                         0x16 => {
                             return Err(io::Error::new(
                                 io::ErrorKind::Unsupported,
@@ -915,10 +964,14 @@ impl AsyncRead for CustomTlsStream {
             if self.read_eof {
                 return Poll::Ready(Ok(()));
             }
+            if self.update_pending {
+                std::task::ready!(self.as_mut().poll_flush(cx))?;
+                self.update_pending = false;
+            }
             if let Err(e) = self.drain_encrypted_records() {
                 return Poll::Ready(Err(e));
             }
-            if !self.read_plain.is_empty() || self.read_eof {
+            if self.update_pending || !self.read_plain.is_empty() || self.read_eof {
                 continue;
             }
             let mut tmp = [0u8; 4096];
@@ -1263,8 +1316,10 @@ pub(crate) async fn connect(
     let sf_hash = hash_alg.digest(&transcript);
     let derived2 = hash_alg.derive_secret(&handshake_secret, b"derived", &empty_hash);
     let master_secret = hash_alg.hkdf_extract(&derived2, &zeros);
-    let c_ap_secret = hash_alg.derive_secret(&master_secret, b"c ap traffic", &sf_hash);
-    let s_ap_secret = hash_alg.derive_secret(&master_secret, b"s ap traffic", &sf_hash);
+    let c_ap_secret =
+        zeroize::Zeroizing::new(hash_alg.derive_secret(&master_secret, b"c ap traffic", &sf_hash));
+    let s_ap_secret =
+        zeroize::Zeroizing::new(hash_alg.derive_secret(&master_secret, b"s ap traffic", &sf_hash));
 
     // Send ChangeCipherSpec + encrypted Client Finished
     let c_fin_key = hash_alg.hkdf_expand_label(&c_hs_secret, b"finished", &[], hash_alg.len());
@@ -1293,6 +1348,7 @@ pub(crate) async fn connect(
         read_plain: BytesMut::new(),
         read_eof: false,
         write_buf: BytesMut::new(),
+        update_pending: false,
     })
 }
 #[cfg(all(test, feature = "reality"))]
@@ -1387,5 +1443,54 @@ mod tests {
             assert_eq!(ty, 0x17);
             assert_eq!(pt, b"hello reality tls13");
         }
+    }
+}
+
+#[tokio::test]
+async fn key_updates() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pair = |s: tokio::io::DuplexStream| {
+        let cipher = || TrafficCipher::new(CipherKind::Aes128Gcm, HashAlg::Sha256, &[9; 32]);
+        CustomTlsStream {
+            inner: Box::new(s),
+            read_cipher: cipher(),
+            write_cipher: cipher(),
+            read_direct: false,
+            write_direct: false,
+            read_raw: BytesMut::new(),
+            read_plain: BytesMut::new(),
+            read_eof: false,
+            write_buf: BytesMut::new(),
+            update_pending: false,
+        }
+    };
+    let (a, b) = tokio::io::duplex(1024);
+    let (mut client, mut server) = (pair(a), pair(b));
+    for flag in [0, 1, 1, 0] {
+        let key = server.write_cipher.secret.clone();
+        let update = server
+            .write_cipher
+            .encrypt_record(22, &[24, 0, 0, 1, flag])
+            .unwrap();
+        server.inner.write_all(&update).await.unwrap();
+        server.write_cipher.rotate();
+        assert_ne!(key, server.write_cipher.secret);
+        assert_eq!(server.write_cipher.seq, 0);
+        server.write_all(b"hello").await.unwrap();
+        let mut b = [0; 5];
+        client.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"hello");
+        client.write_all(b"world").await.unwrap();
+        server.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"world");
+        assert_eq!(server.read_cipher.secret, client.write_cipher.secret);
+    }
+    for bad in [&[24, 0, 0, 0][..], &[24, 0, 0, 1, 2], &[24, 0, 0, 1]] {
+        let frame = server.write_cipher.encrypt_record(22, bad).unwrap();
+        client.read_raw.extend(frame);
+        assert_eq!(
+            client.drain_encrypted_records().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        )
     }
 }

@@ -1159,6 +1159,20 @@ fn parse_one_link(link: &str) -> Option<Node> {
     Some(n)
 }
 
+#[cfg(any(feature = "quic", feature = "yaml"))]
+pub(crate) fn hy2_obfs(node: &Node) -> Result<Option<&str>, String> {
+    match node.obfs.as_deref().unwrap_or("") {
+        "" => Ok(None),
+        "salamander" => node
+            .obfs_password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(Some)
+            .ok_or_else(|| "Salamander requires obfs-password".into()),
+        _ => Err("unsupported Hysteria2 obfs".into()),
+    }
+}
+
 #[cfg(test)]
 mod fetch_safety_tests {
     use super::*;

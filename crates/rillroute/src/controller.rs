@@ -141,7 +141,7 @@ pub async fn serve(
         {
             return reply(&mut stream, "", 403, json!({})).await;
         }
-        cors=format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, PUT, PATCH, DELETE, OPTIONS\r\n");
+        cors=format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n");
         if method == "OPTIONS" && private && cfg.private_network && !secret.is_empty() {
             cors.push_str("Access-Control-Allow-Private-Network: true\r\n");
         }
@@ -268,6 +268,19 @@ async fn dispatch(
         }
         ("GET", "/rules") => {
             json!({"rules":h.config().rules.custom_rules.iter().map(|r|json!({"type":r.kind,"payload":r.value,"proxy":r.target})).collect::<Vec<_>>()})
+        }
+        #[cfg(feature = "dns")]
+        ("POST", "/cache/fakeip/flush") => {
+            let (cache, fakeip) = h.flush_fakeip();
+            json!({"cache":cache,"fakeip":fakeip,"flushed":cache+fakeip})
+        }
+        ("PUT", p) if p.starts_with("/providers/rules/") => {
+            let name = decode(&p["/providers/rules/".len()..]);
+            if !h.config().rules.providers.iter().any(|r| r.name == name) {
+                return Ok(missing);
+            }
+            let closed = h.refresh_rule_provider(&name).await?;
+            json!({"name":name,"closed":closed})
         }
         ("GET", "/providers/rules") => {
             let mut p = json!({});

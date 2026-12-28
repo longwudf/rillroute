@@ -4,17 +4,17 @@
 
 RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端。单线程 Tokio 运行时配合连接配额、按需解码的域名规则和有界缓存，控制常驻开销。
 
-| v0.3.0 · AArch64 Linux musl | 默认路由器档 | 全功能档 |
+| v0.4.0 · AArch64 Linux musl | 默认路由器档 | 全功能档 |
 |---|---:|---:|
-| 静态 ELF | 3.338 MiB | 3.538 MiB |
-| XZ，单线程级别 6 | 1.778 MiB | 1.866 MiB |
+| 静态 ELF | 3.391 MiB | 3.598 MiB |
+| XZ，单线程级别 6 | 1.801 MiB | 1.890 MiB |
 
 - **精准断连**。切换策略或热重载时重算活动 TCP 与 UDP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
 - **智能选优**。支持 select、url-test、fallback、load-balance，自动测试共用四个并发槽位，并通过延迟容差降低频繁切换。
 - **低内存**。CLI 在 Linux 按内存容量选择 64、160 或 256 个连接槽位。其他平台默认 160 个。真机 RSS 需按具体负载测量。
 - **可嵌入**。应用可直接使用 [rillroute-core](crates/rillroute-core)，自行管理运行时、存储和界面。
 
-以上为 Phase 4 前已实测基线。WSL2 Linux musl 原生 TUN + 内核 WireGuard 32 条轻载 TCP 流 RSS **4.625 MiB**，非路由器实测或峰值上限，详见[实测说明](docs/benchmarks.md)。
+以下为 v0.3.0 内存历史样本。WSL2 Linux musl 原生 TUN + 内核 WireGuard 32 条轻载 TCP 流 RSS **4.625 MiB**，非路由器实测或峰值上限，详见[实测说明](docs/benchmarks.md)。
 
 [下载多平台构建](https://github.com/longwudf/rillroute/releases) · [下游迁移与回滚指南](docs/migration.md)
 
@@ -30,7 +30,7 @@ cargo build --locked --release -p rillroute
 
 最小配置只在本机 7890 端口提供 HTTP 和 SOCKS5 TCP 入站，默认直连。Windows 使用 `target\release\rillroute.exe`。启用本地 DNS 和 REST 可选用 [example.yaml](configs/example.yaml)。使用 Ctrl+C 关闭，Unix 下可发送 SIGHUP 重载。
 
-v0.3.1 安全兼容性提示：非透明 DIRECT TCP 及延迟探测仅允许公网目标；透明代理/TUN 仍支持局域网访问。控制器 WebSocket 客户端须应答 Ping；不支持的 Hysteria2 obfs（含 salamander）配置将直接报错。
+v0.4.0 支持 Hysteria2 Salamander、REALITY 密钥更新、DNS over TLS、缓存清理与单个规则集刷新。非透明 DIRECT TCP 及延迟探测仅允许公网目标；透明代理/TUN 仍支持局域网访问。控制器 WebSocket 客户端须应答 Ping。未知混淆类型会触发配置错误。
 
 ## 构建选项
 
@@ -39,8 +39,8 @@ v0.3.1 安全兼容性提示：非透明 DIRECT TCP 及延迟探测仅允许公�
 | Feature | 内容 |
 |---|---|
 | yaml | 主配置加载与校验，命令行读取文件需要此项 |
-| dns | DNS UDP/TCP 监听、DoH、Fake-IP、域名策略 |
-| redirect | Linux IPv4 TCP REDIRECT |
+| dns | DNS UDP/TCP 监听、DoH、DoT、Fake-IP、域名策略 |
+| redirect | Linux IPv4/IPv6 TCP REDIRECT |
 | quic | Hysteria2 和 TUIC v5 |
 | embedded-geosite | 13 组内置 MRS 数据 |
 | controller | CLI 的独立 REST 控制器 |

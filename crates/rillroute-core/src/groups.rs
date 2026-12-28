@@ -33,7 +33,40 @@ pub struct GroupSnapshot {
     pub config: ProxyGroupConfig,
 }
 
+struct GroupRelay {
+    name: String,
+    current: Arc<RwLock<String>>,
+    members: HashMap<String, Arc<dyn Outbound>>,
+}
+impl GroupRelay {
+    fn active(&self) -> &dyn Outbound {
+        self.members[self.current.read().unwrap().as_str()].as_ref()
+    }
+}
+impl Outbound for GroupRelay {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &str {
+        "group"
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        t: &'a crate::netutil::TargetAddr,
+    ) -> crate::outbound::DialFuture<'a> {
+        self.active().dial_tcp(t)
+    }
+    #[cfg(feature = "udp")]
+    fn supports_udp(&self) -> bool {
+        self.active().supports_udp()
+    }
+    #[cfg(feature = "udp")]
+    fn dial_udp<'a>(&'a self, t: &'a crate::netutil::TargetAddr) -> crate::udp::Dial<'a> {
+        self.active().dial_udp(t)
+    }
+}
 pub struct ProxyManager {
+    dialers: HashMap<String, String>,
     pub outbounds: HashMap<String, Arc<dyn Outbound>>,
     pub groups: HashMap<String, GroupRuntime>,
     pub group_order: Vec<String>,
@@ -46,7 +79,7 @@ pub struct ProxyManager {
 pub struct GroupRuntime {
     pub config: ProxyGroupConfig,
     pub members: Vec<String>,
-    pub current: RwLock<String>,
+    pub current: Arc<RwLock<String>>,
     pub rr_counter: AtomicUsize,
     pub last_check: RwLock<u64>,
     pub interval: u32,
@@ -170,51 +203,12 @@ impl ProxyManager {
             }
         }
 
-        // Pass 2: build dialer-proxy chained nodes (Clash relay support!)
-        // Resolve dependencies before dependants, independent of YAML order.
-        while !chained.is_empty() {
-            let last = chained.len();
-            let pending = std::mem::take(&mut chained);
-            for (src, node, key) in pending {
-                let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
-                let relay_key = aliases
-                    .get(&src.id)
-                    .and_then(|names| names.get(relay_name))
-                    .map(String::as_str)
-                    .unwrap_or(relay_name);
-                if !outbounds.contains_key(relay_key) {
-                    chained.push((src, node, key));
-                    continue;
-                }
-                let relay = Some(
-                    outbounds
-                        .get(relay_key)
-                        .cloned()
-                        .ok_or_else(|| format!("无效的 dialer-proxy: {relay_name}"))?,
-                );
-                let ctx = DialContext {
-                    upstream_dns,
-                    family: node
-                        .family
-                        .clone()
-                        .unwrap_or_else(|| src.options.family.clone()),
-                    pinned_sha256: cfg.effective_pin(src, node),
-                    skip_verify: cfg.skip_verify_active(src, node),
-                    relay,
-                };
-                let mut named = node.clone();
-                named.name = key.clone();
-                #[cfg(feature = "wireguard")]
-                if let Some(w) = named.wireguard.as_mut() {
-                    w.budget = cfg.budget.clone()
-                }
-                outbounds.insert(key, build_outbound(named, ctx)?);
-            }
-
-            if last == chained.len() {
-                return Err("dialer-proxy 节点缺失或循环引用".into());
-            }
-        }
+        let known: HashSet<_> = outbounds
+            .keys()
+            .cloned()
+            .chain(chained.iter().map(|(_, _, k)| k.clone()))
+            .collect();
+        let mut dialers = HashMap::new();
         // Build Proxy Groups with dynamic include-all + filter + exclude-filter
         let group_names: HashSet<String> = cfg.groups.iter().map(|g| g.name.clone()).collect();
         let mut groups = HashMap::new();
@@ -224,8 +218,7 @@ impl ProxyManager {
             let mut members = Vec::new();
             let mut seen = HashSet::new();
             for m in g.proxies.iter().filter(|_| g.source_id.is_none()) {
-                if (outbounds.contains_key(m) || group_names.contains(m)) && seen.insert(m.clone())
-                {
+                if (known.contains(m) || group_names.contains(m)) && seen.insert(m.clone()) {
                     members.push(m.clone());
                 }
             }
@@ -236,7 +229,7 @@ impl ProxyManager {
                     if g.source_id.as_ref().is_some_and(|wanted| wanted != *id) {
                         continue;
                     }
-                    if !outbounds.contains_key(name) {
+                    if !known.contains(name) {
                         continue;
                     }
                     if let Some(ref re) = re_inc {
@@ -283,7 +276,7 @@ impl ProxyManager {
                 GroupRuntime {
                     config: g.clone(),
                     members,
-                    current: RwLock::new(initial),
+                    current: Arc::new(RwLock::new(initial)),
                     rr_counter: AtomicUsize::new(0),
                     last_check: RwLock::new(0),
                     interval: if cfg.urltest_interval > 0 {
@@ -304,8 +297,69 @@ impl ProxyManager {
             );
         }
 
+        // Pass 2: build dialer-proxy chained nodes (Clash relay support!)
+        // Resolve dependencies before dependants, independent of YAML order.
+        while !chained.is_empty() {
+            let last = chained.len();
+            let pending = std::mem::take(&mut chained);
+            for (src, node, key) in pending {
+                let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
+                let relay_key = aliases
+                    .get(&src.id)
+                    .and_then(|names| names.get(relay_name))
+                    .map(String::as_str)
+                    .unwrap_or(relay_name);
+                let relay = if let Some(ob) = outbounds.get(relay_key) {
+                    Some(ob.clone())
+                } else if let Some(group) = groups.get(relay_key) {
+                    if group.members.is_empty() || group.config.kind == GroupKind::LoadBalance {
+                        return Err("dialer-proxy 需要单一活动成员".into());
+                    }
+                    let Some(members) = group
+                        .members
+                        .iter()
+                        .map(|m| Some((m.clone(), outbounds.get(m)?.clone())))
+                        .collect::<Option<HashMap<_, _>>>()
+                    else {
+                        chained.push((src, node, key));
+                        continue;
+                    };
+                    Some(Arc::new(GroupRelay {
+                        current: group.current.clone(),
+                        members,
+                        name: relay_key.to_owned(),
+                    }) as Arc<dyn Outbound>)
+                } else {
+                    chained.push((src, node, key));
+                    continue;
+                };
+                dialers.insert(key.clone(), relay_key.to_owned());
+                let ctx = DialContext {
+                    upstream_dns,
+                    family: node
+                        .family
+                        .clone()
+                        .unwrap_or_else(|| src.options.family.clone()),
+                    pinned_sha256: cfg.effective_pin(src, node),
+                    skip_verify: cfg.skip_verify_active(src, node),
+                    relay,
+                };
+                let mut named = node.clone();
+                named.name = key.clone();
+                #[cfg(feature = "wireguard")]
+                if let Some(w) = named.wireguard.as_mut() {
+                    w.budget = cfg.budget.clone()
+                }
+                outbounds.insert(key, build_outbound(named, ctx)?);
+            }
+
+            if last == chained.len() {
+                return Err("dialer-proxy 节点缺失或循环引用".into());
+            }
+        }
         Ok(Self {
             outbounds,
+            dialers,
             groups,
             group_order,
             latencies: Arc::new(RwLock::new(HashMap::new())),
@@ -345,6 +399,19 @@ impl ProxyManager {
             }
             chain.push(cur.clone());
             if let Some(ob) = self.outbounds.get(&cur) {
+                let mut node = &cur;
+                while let Some(via) = self.dialers.get(node) {
+                    if let Some(g) = self.groups.get(via) {
+                        let active = g.current.read().unwrap();
+                        let Some((member, _)) = self.outbounds.get_key_value(&*active) else {
+                            break;
+                        };
+                        chain.push(member.clone());
+                        node = member;
+                    } else {
+                        node = via;
+                    }
+                }
                 return (ob.clone(), chain);
             }
             if let Some(grp) = self.groups.get(&cur) {

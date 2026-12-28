@@ -1,5 +1,13 @@
 # RillRoute 版本记录
 
+## v0.4.0
+
+- Hysteria2 新增 Salamander 数据报混淆，支持端口跳跃并拒绝未知类型。
+- REALITY 支持 TLS 1.3 单向与双向 KeyUpdate，轮换后重置序列号并清除旧密钥。
+- DNS 增加 tls:// 上游与全程超时。Linux REDIRECT 支持 IPv6 和 IPv4 映射地址。
+- 控制器支持清理 DNS 与未固定的 Fake-IP 缓存、按名称刷新 HTTPS 规则集。修复嵌入配置中策略组成员变化沿多级中继传播的问题。
+- AArch64 Linux musl 默认档 ELF 3.391 MiB，XZ 1.801 MiB。全功能档 ELF 3.598 MiB，XZ 1.890 MiB。
+
 ## v0.3.1
 
 安全及稳定性维护版本（保持纯 Rust 与原有跨平台发布流程）。

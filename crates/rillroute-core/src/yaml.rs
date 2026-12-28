@@ -106,16 +106,13 @@ impl AppConfig {
             {
                 return Err(format!("proxies[{i}] 缺少密码"));
             }
-            // A configured Hysteria2 obfuscation must not silently downgrade
-            // to ordinary QUIC. Salamander is not implemented on the wire.
-            if n.kind == "hysteria2"
-                && item
-                    .get("obfs")
-                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-            {
-                return Err(format!(
-                    "proxies[{i}] unsupported Hysteria2 obfs (including salamander)"
-                ));
+            if n.kind == "hysteria2" {
+                for k in ["obfs", "obfs-password"] {
+                    if item.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                        return Err(format!("proxies[{i}] invalid {k}"));
+                    }
+                }
+                sub::hy2_obfs(n).map_err(|e| format!("proxies[{i}] {e}"))?;
             }
             if !cfg!(feature = "quic") && matches!(&*n.kind, "tuic" | "hysteria2") {
                 return Err("需要 quic feature".into());
@@ -356,6 +353,9 @@ impl AppConfig {
             .chain(&cfg.dns.fallback_upstreams)
             .chain(cfg.dns.nameserver_policy.values())
         {
+            if crate::netutil::dot_addr(spec).is_some() {
+                continue;
+            }
             let raw = spec
                 .strip_prefix("udp://")
                 .or_else(|| spec.strip_prefix("tcp://"))
@@ -495,8 +495,12 @@ fn tproxy_gate() {
 }
 
 #[test]
-fn hysteria2_obfs_is_rejected_explicitly() {
-    let input = "proxies:\n  - {name: hy, type: hysteria2, server: example.org, port: 443, password: test, obfs: salamander, obfs-password: test}\nrules: ['MATCH,DIRECT']";
+fn hysteria2_obfs_validation() {
+    let input = "mixed-port: 7890\nproxies:\n  - {name: hy, type: hysteria2, server: example.org, port: 443, password: test, obfs: unknown, obfs-password: test}\nrules: ['MATCH,DIRECT']";
+    let valid = input.replace("unknown", "salamander");
+    #[cfg(feature = "quic")]
+    crate::Config::from_yaml(&valid).unwrap();
+    assert!(crate::Config::from_yaml(&valid.replace(", obfs-password: test", "")).is_err());
     let Err(error) = crate::Config::from_yaml(input) else {
         panic!("unsupported obfs was accepted")
     };

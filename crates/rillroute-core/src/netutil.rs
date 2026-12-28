@@ -189,56 +189,118 @@ pub fn normalize_mac(s: &str) -> Option<String> {
     Some(clean)
 }
 
-/// Linux IPv4 netfilter REDIRECT original destination (SO_ORIGINAL_DST = 80).
 #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
-pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
-    use std::os::unix::io::AsRawFd;
-    #[repr(C)]
-    struct SockAddrIn {
-        sin_family: u16,
-        sin_port: u16,
-        sin_addr: [u8; 4],
-        sin_zero: [u8; 8],
+mod original {
+    use super::*;
+    use std::{mem::size_of, os::fd::AsRawFd};
+    fn parse(raw: &libc::sockaddr_storage, len: usize, v6: bool) -> io::Result<SocketAddr> {
+        let family = raw.ss_family as i32;
+        // SAFETY: storage is initialized, aligned for both layouts, and the
+        // family and returned byte count are checked before each cast.
+        if v6 && family == libc::AF_INET6 && len == size_of::<libc::sockaddr_in6>() {
+            let a = unsafe { &*std::ptr::from_ref(raw).cast::<libc::sockaddr_in6>() };
+            let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
+            let port = u16::from_be(a.sin6_port);
+            return Ok(match ip.to_ipv4_mapped() {
+                Some(v) => SocketAddr::new(v.into(), port),
+                None => std::net::SocketAddrV6::new(
+                    ip,
+                    port,
+                    u32::from_be(a.sin6_flowinfo),
+                    a.sin6_scope_id,
+                )
+                .into(),
+            });
+        }
+        if !v6 && family == libc::AF_INET && len == size_of::<libc::sockaddr_in>() {
+            let a = unsafe { &*std::ptr::from_ref(raw).cast::<libc::sockaddr_in>() };
+            return Ok(SocketAddr::new(
+                Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into(),
+                u16::from_be(a.sin_port),
+            ));
+        }
+        Err(io::ErrorKind::InvalidData.into())
     }
-    extern "C" {
-        fn getsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *mut std::ffi::c_void,
-            optlen: *mut u32,
-        ) -> i32;
+    pub fn get_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
+        let v6 = stream.local_addr()?.ip().to_canonical().is_ipv6();
+        let level = if v6 {
+            libc::IPPROTO_IPV6
+        } else {
+            libc::IPPROTO_IP
+        };
+        let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: zero initializes plain storage. The borrowed fd stays open,
+        // and getsockopt receives the full writable capacity of the output.
+        let mut raw: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                level,
+                80,
+                std::ptr::from_mut(&mut raw).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        parse(&raw, len as usize, v6)
     }
-    const IPPROTO_IP: i32 = 0;
-    const SO_ORIGINAL_DST: i32 = 80;
-    let mut sa = SockAddrIn {
-        sin_family: 0,
-        sin_port: 0,
-        sin_addr: [0; 4],
-        sin_zero: [0; 8],
-    };
-    let mut len = std::mem::size_of::<SockAddrIn>() as u32;
-    let rc = unsafe {
-        getsockopt(
-            stream.as_raw_fd(),
-            IPPROTO_IP,
-            SO_ORIGINAL_DST,
-            (&mut sa as *mut SockAddrIn).cast(),
-            &mut len,
+    #[test]
+    fn address_layout() {
+        assert_eq!(size_of::<libc::sockaddr_in>(), 16);
+        assert_eq!(size_of::<libc::sockaddr_in6>(), 28);
+        // SAFETY: zeroed storage is valid and large enough for an aligned sockaddr_in6.
+        let mut raw: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        for ip in ["2001:db8::7", "::ffff:192.0.2.8"] {
+            let a = unsafe { &mut *std::ptr::from_mut(&mut raw).cast::<libc::sockaddr_in6>() };
+            a.sin6_family = libc::AF_INET6 as _;
+            a.sin6_port = 443u16.to_be();
+            a.sin6_addr.s6_addr = ip.parse::<Ipv6Addr>().unwrap().octets();
+            assert_eq!(
+                parse(&raw, 28, true).unwrap(),
+                SocketAddr::new(ip.parse::<IpAddr>().unwrap().to_canonical(), 443)
+            );
+            assert!(parse(&raw, 16, true).is_err());
+            assert!(parse(&raw, 16, false).is_err());
+        }
+    }
+}
+#[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
+pub use original::get_original_dst;
+
+#[cfg(any(feature = "yaml", feature = "dns"))]
+pub(crate) fn dot_addr(s: &str) -> Option<(&str, u16)> {
+    let raw = s.strip_prefix("tls://")?;
+    if raw.contains(['/', '?', '#', '@']) || raw.ends_with(':') {
+        return None;
+    }
+    let (host, port) = if let Some(v) = raw.strip_prefix('[') {
+        let (ip, tail) = v.split_once(']')?;
+        ip.parse::<Ipv6Addr>().ok()?;
+        (
+            ip,
+            if tail.is_empty() {
+                853
+            } else {
+                tail.strip_prefix(':')?.parse().ok()?
+            },
         )
+    } else if raw.parse::<Ipv6Addr>().is_ok() {
+        (raw, 853)
+    } else if let Some((h, p)) = raw.split_once(':') {
+        (h, p.parse().ok()?)
+    } else {
+        (raw, 853)
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    if port == 0
+        || host.is_empty()
+        || rustls::pki_types::ServerName::try_from(host).is_err()
+        || host.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))
+    {
+        return None;
     }
-    if sa.sin_family != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not AF_INET original dst",
-        ));
-    }
-    let ip = Ipv4Addr::from(sa.sin_addr);
-    let port = u16::from_be(sa.sin_port);
-    Ok(SocketAddr::new(IpAddr::V4(ip), port))
+    Some((host, port))
 }
 
 pub async fn resolve_host_ips(
