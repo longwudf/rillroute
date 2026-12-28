@@ -154,8 +154,7 @@ impl Admin {
                 let h = _handle.clone();
                 let tx = _tx.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = controller::serve(stream, h, tx).await;
+                    let _ = controller::serve(stream, h, tx, permit).await;
                 });
             }
             return Ok(());

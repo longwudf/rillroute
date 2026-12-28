@@ -10,6 +10,8 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
 };
+#[cfg(feature = "controller-ws")]
+mod ws;
 type Reload = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 async fn reply(s: &mut TcpStream, cors: &str, code: u16, v: Value) -> io::Result<()> {
@@ -31,7 +33,12 @@ async fn reply(s: &mut TcpStream, cors: &str, code: u16, v: Value) -> io::Result
     s.write_all(format!("HTTP/1.1 {code} {status}\r\n{cors}Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
     s.write_all(&body).await}).await?
 }
-pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Result<()> {
+pub async fn serve(
+    mut stream: TcpStream,
+    h: EngineHandle,
+    tx: Reload,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut chunk = [0; 1024];
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -49,6 +56,8 @@ pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Re
     let mut request = lines.next().unwrap_or("").split_whitespace();
     let method = request.next().unwrap_or("");
     let uri = request.next().unwrap_or("");
+    #[cfg(feature = "controller-ws")]
+    let mut upgrade = ws::Upgrade::default();
     let mut token = "";
     let mut length = 0;
     let mut origin = None;
@@ -57,6 +66,10 @@ pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Re
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             match k.to_ascii_lowercase().as_str() {
+                #[cfg(feature = "controller-ws")]
+                k @ ("upgrade" | "connection" | "sec-websocket-version" | "sec-websocket-key") => {
+                    upgrade.header(k, v.trim())
+                }
                 "authorization" => token = v.trim().strip_prefix("Bearer ").unwrap_or(""),
                 "content-length" => length = v.trim().parse::<usize>().unwrap_or(usize::MAX),
                 "transfer-encoding" => return Ok(()),
@@ -93,8 +106,35 @@ pub async fn serve(mut stream: TcpStream, h: EngineHandle, tx: Reload) -> io::Re
         return reply(&mut stream, &cors, 400, json!({})).await;
     }
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    #[cfg(feature = "controller-ws")]
+    let query_token = ws::param(query, "token").map(decode);
+    #[cfg(feature = "controller-ws")]
+    let token = if upgrade.requested && token.is_empty() {
+        query_token.as_deref().unwrap_or("")
+    } else {
+        token
+    };
     if !secret.is_empty() && !bool::from(secret.as_bytes().ct_eq(token.as_bytes())) {
         return reply(&mut stream, &cors, 401, json!({})).await;
+    }
+    #[cfg(feature = "controller-ws")]
+    if upgrade.requested {
+        if method != "GET"
+            || request.next() != Some("HTTP/1.1")
+            || host.is_empty()
+            || length != 0
+            || raw.len() != end
+            || !upgrade.valid()
+            || !matches!(path, "/traffic" | "/memory" | "/connections" | "/logs")
+        {
+            return reply(&mut stream, &cors, 400, json!({})).await;
+        }
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let Ok(_slot) = SLOTS.try_acquire() else {
+            return reply(&mut stream, &cors, 503, json!({})).await;
+        };
+        drop(_permit);
+        return upgrade.run(stream, h, path, query, &cors, &secret).await;
     }
     let mut body = raw[end..].to_vec();
     let n = body.len().min(length);

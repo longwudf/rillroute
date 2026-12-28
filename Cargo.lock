@@ -1245,11 +1245,14 @@ dependencies = [
 name = "rillroute"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "percent-encoding",
  "rillroute-core",
  "serde_json",
+ "sha1",
  "subtle",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

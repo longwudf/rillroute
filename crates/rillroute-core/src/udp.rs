@@ -445,14 +445,17 @@ pub(crate) async fn associate(
     let mut bound = (port != 0).then_some(port);
     let mut end = [0];
     loop {
-        tokio::select! {
-        biased;
-        _=client.read(&mut end)=>return Ok(()),
-        packet=receive(&relay)=>{
-        let (buf,src)=packet?;
-        if src.ip()!=peer.ip()||bound.is_some_and(|p|p!=src.port()){continue}
-        if let Ok((target,payload))=unpack(&buf){bound=Some(src.port());assoc.dispatch(src,target,ReturnPath::Socks(relay.clone()),payload);}
+        let (buf, src) = tokio::select! {
+            biased;
+            _=client.read(&mut end)=>return Ok(()),
+            packet=receive(&relay)=>packet?,
+        };
+        if src.ip() != peer.ip() || bound.is_some_and(|p| p != src.port()) {
+            continue;
         }
+        if let Ok((target, payload)) = unpack(&buf) {
+            bound = Some(src.port());
+            assoc.dispatch(src, target, ReturnPath::Socks(relay.clone()), payload);
         }
     }
 }
