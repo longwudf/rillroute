@@ -3,6 +3,11 @@ on:
   push:
     branches: ['**']
   workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        required: false
+        default: ''
   pull_request:
   workflow_dispatch:
 permissions:
@@ -19,6 +24,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          persist-credentials: false
       - name: Install Rust
         shell: bash
         run: |
@@ -96,6 +104,9 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static -C linker=rust-lld -C link-self-contained=yes
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          persist-credentials: false
       - run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET"
           rustup override set "$RUST_TOOLCHAIN"
