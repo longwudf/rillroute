@@ -4,12 +4,12 @@
 
 RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端。单线程 Tokio 运行时配合连接配额、按需解码的域名规则和有界缓存，控制常驻开销。
 
-| v0.1.0 全功能构建 | AArch64 Linux musl |
+| v0.2.0 全功能构建 | AArch64 Linux musl |
 |---|---:|
-| 静态 ELF | 3.231 MiB |
-| XZ，单线程级别 6 | 1.734 MiB |
+| 静态 ELF | 3.340 MiB |
+| XZ，单线程级别 6 | 1.779 MiB |
 
-- **精准断连**。切换策略或热重载时重算活动 TCP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
+- **精准断连**。切换策略或热重载时重算活动 TCP 与 UDP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
 - **智能选优**。支持 select、url-test、fallback、load-balance，自动测试共用四个并发槽位，并通过延迟容差降低频繁切换。
 - **低内存**。CLI 在 Linux 按内存容量选择 64、160 或 256 个连接槽位。其他平台默认 160 个。真机 RSS 需按具体负载测量。
 - **可嵌入**。应用可直接使用 [rillroute-core](crates/rillroute-core)，自行管理运行时、存储和界面。
@@ -28,7 +28,7 @@ cargo build --locked --release -p rillroute
 
 ## 构建选项
 
-核心库默认不启用可选能力。CLI 默认开启下列六个开关，监听器按 YAML 配置启动。
+核心库默认不启用可选能力。CLI 默认开启下表中除 tproxy 以外的开关，监听器按 YAML 配置启动。
 
 | Feature | 内容 |
 |---|---|
@@ -38,6 +38,11 @@ cargo build --locked --release -p rillroute
 | quic | Hysteria2 和 TUIC v5 |
 | embedded-geosite | 13 组内置 MRS 数据 |
 | controller | CLI 的独立 REST 控制器 |
+| controller-ws | 实时流量、连接、内存和日志订阅 |
+| udp | SOCKS5 关联、按内存分档的会话表和 UDP 出站 |
+| tproxy | 可选 Linux IPv4/IPv6 透明 TCP 与 UDP 入站 |
+
+在配置中添加 `udp: true` 开启 SOCKS5 UDP，单独为允许转发的代理节点设置同名选项。详见[配置说明](docs/configuration.md)和[体积与测试报告](docs/phase2.md)。
 
 ```sh
 cargo build --locked --release -p rillroute --no-default-features --features yaml,dns

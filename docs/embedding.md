@@ -28,3 +28,7 @@ EngineHandle 可克隆。reload 接收完整候选 Config，返回需要断开�
 DeviceResolver 查询本地设备缓存，HostReporter.try_report 接收累计统计。两个回调都应立即返回，耗时 I/O 可通过有界队列委派。ResourceProvider 返回连接配额。ConfigStore 供宿主封装 JSON 读写，宿主负责在成功更新后持久化。旧 JSON 未包含独立监听器，需由宿主填充 Config.listeners。Config.standard 默认关闭，保留设备和预设分流。YAML 入口会开启该选项。
 
 Web UI、认证策略、进程信号和控制器属于宿主。Core 不会自行启动 HTTP 控制器。使用 builder 的 upstream、ca_pem、devices、resources 和 reporter 设置实例参数。定时订阅更新通过 Config.sources 使用，更新结果保存在内存中。
+
+## UDP
+
+启用 `udp` 后，出站通过 `Outbound::dial_udp` 按目标建立 `UdpSession`。send 和 recv 每次处理一份完整数据报。默认实现返回 Unsupported。流式协议接收端应跨发送操作保留未完成的读取。使用 `EngineHandle::udp_sessions()` 观察当前会话数，退出前等待 `shutdown().await` 收回连接和队列配额。

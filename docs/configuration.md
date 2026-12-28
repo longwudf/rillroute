@@ -8,10 +8,10 @@
 
 - mixed-port、port、socks-port、redir-port 分别配置混合、HTTP、SOCKS5 和 Linux IPv4 透明 TCP 入口。0 表示关闭。bind-address 使用 IP 或 *。allow-lan 默认关闭。authentication 为 user:password 字符串列表。请限制配置文件读取权限。
 - mode 支持 rule、global 和 direct。规则按声明顺序匹配，未命中时直连。global 默认选择首个策略组，未配置组时使用 DIRECT。建议明确设置 MATCH。log-level 可用 debug、info、warning、error、silent，当前仅保存该设置，诊断错误由 CLI 输出。
-- proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。启用 QUIC 出站时，应用数据仍为 TCP 流。
+- proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。QUIC 出站可承载 TCP 和 UDP。
 - proxy-groups 支持 select、url-test、fallback、load-balance。测速和订阅地址会产生外部网络请求。rules 支持域名、IP 网段、端口、GeoSite、GEOIP、RULE-SET、MATCH 等。GEOIP 仅含内置的 PRIVATE、LAN、TELEGRAM 和精简 CN IPv4 范围。
 - rule-providers 使用 file + path 或 http + HTTPS URL，支持 domain、ipcidr、classical 的文本或 YAML payload。文件相对主配置解析。远程规则集启动时加载，失败会阻止发布候选配置，更新间隔按整小时处理。外部二进制 MRS 提供器尚未接入。内置 GeoSite 从核心库中的快照按需解码。
-- dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，需配合 Linux REDIRECT 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp:// 或 https:// 地址。nameserver-policy 每个匹配模式指定一个字符串上游。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
+- dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，透明部署需配合 Linux REDIRECT 或 TPROXY 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp:// 或 https:// 地址。nameserver-policy 每个匹配模式指定一个字符串上游。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
 
 ## 外部控制
 
@@ -28,4 +28,42 @@
 |GET、DELETE|/connections|查看、清空活动连接|
 |DELETE|/connections/{id}|断开单条连接|
 
-重载会先准备配置、出站、规则及新增监听器。准备失败时保留旧状态。相同端口上更换监听协议会产生绑定冲突，需另选端口或重启。对同一出口改名会触发连接重评估。未提供 Web UI、WebSocket、通用 UDP 转发或 TUN。
+重载会先准备配置、出站、规则及新增监听器。准备失败时保留旧状态。相同端口上更换监听协议会产生绑定冲突，需另选端口或重启。对同一出口改名会触发连接重评估。
+
+## UDP 和透明代理
+
+```yaml
+mixed-port: 7890
+udp: true
+udp-timeout: 60
+udp-max-sessions: 64
+rules:
+  - MATCH,DIRECT
+```
+
+SOCKS5 的 TCP 控制连接决定关联寿命。客户端需保持控制连接，并从同一 IP 和端口发送数据报。支持 SOCKS5 未分片帧。配置节点也需要设置 `udp: true`。DIRECT、SOCKS5、Shadowsocks、Trojan、VMess、VLESS、Hysteria2 和 TUIC v5 支持转发。TUIC 可选 `udp-relay-mode: native` 或 `quic`。REJECT、缺少 UDP 能力的节点和不支持的链路会记录错误。QUIC UDP 不接受 dialer-proxy。其他链式配置请确保中继声明 UDP 能力。
+
+内存档位将全局会话限制为 64、128 或 256。udp-max-sessions 可进一步收紧，范围 1 到 256。单源 IP 上限为全局的一半，至少 1 条。空闲超时范围 1 到 3600 秒。队列每会话至多 4 包，另有共享字节配额。4 KiB 缓冲池至多保留 16 块，大包使用后释放。Fake-IP 作为客户端原始目标保存在会话里，分流与拨号使用反查域名，回复使用原始地址和端口。
+
+Linux 下启用 `tproxy` 并配置 `tproxy-port` 可同时监听 TCP 和 UDP。此时 udp 默认开启，显式禁用会校验失败。bind-address 按 IPv4 或 IPv6 指定，非回环绑定还需 allow-lan。redir-port 使用独立端口。宿主负责透明套接字权限、流量标记、策略路由和防火墙，需排除代理自身出站。TCP 支持 TLS SNI 与 HTTP Host 嗅探，UDP 支持 Fake-IP 反查。
+
+## 控制器实时订阅
+
+```yaml
+external-controller: 127.0.0.1:9090
+secret: "replace-with-a-long-random-secret"
+external-controller-cors:
+  allow-origins: ["https://panel.example"]
+  allow-private-network: true
+```
+
+请替换示例密钥与来源。跨域时只允许精确列出的来源，并要求配置密钥。没有密钥时仅接受本机同源浏览器请求。开启私网访问后，允许来源的 OPTIONS 预检请求携带 `Access-Control-Request-Private-Network: true` 时，控制器返回对应许可。浏览器的混合内容限制仍然适用。建议使用可信 HTTPS 反向代理和 WSS，避免在访问日志记录 URL 密钥。
+
+启用 controller-ws 后通过 HTTP/1.1 Upgrade 订阅，使用 Bearer 或 WebSocket 查询参数 token。控制器限制 8 条并发订阅，请求头与请求体分别有 15 秒读取期限。
+
+|路径|内容|
+|---|---|
+|/traffic|每秒采样上、下行字节速率|
+|/memory|inuse 为进程驻留字节数，Linux 读取 RSS，Windows 读取工作集。oslimit 为 Linux cgroup v2 可读的限制。不可用时返回 0|
+|/connections?interval=1000|与 REST 共用连接快照，间隔单位毫秒，限制 100 到 60000|
+|/logs?level=info|文本 JSON 事件，级别支持 debug、info、warning、error、silent|

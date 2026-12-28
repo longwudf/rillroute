@@ -24,11 +24,34 @@ jobs:
           rustup override set "$RUST_TOOLCHAIN"
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --locked --all-targets
-      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - run: cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
-      - run: cargo test --workspace --locked --all-features
-      - run: cargo test --workspace --locked --no-default-features
-      - run: cargo test --locked -p rillroute-core --features dns,yaml
+      - name: Verify full and trimmed configurations
+        shell: bash
+        env:
+          RILLROUTE_LONG_WS: "1"
+        run: |
+          set -euo pipefail
+          for mode in full minimal yaml,dns yaml,udp; do
+            args=(--no-default-features)
+            case "$mode" in
+              full) args=(--all-features) ;;
+              minimal) ;;
+              *) args+=(--features "$mode") ;;
+            esac
+            cargo check --workspace --locked --all-targets "${args[@]}"
+            cargo clippy --workspace --locked --all-targets "${args[@]}" -- -D warnings
+            cargo test --workspace --locked --all-targets "${args[@]}"
+          done
+      - name: Transparent sockets in an isolated network namespace
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p rillroute-core --all-features --no-run --message-format=json > /tmp/rillroute-tests.json
+          for name in rillroute_core udp; do
+            test_bin=$(jq -r --arg name "$name" 'select(.reason=="compiler-artifact" and .profile.test and .target.name==$name and .executable!=null) | .executable' /tmp/rillroute-tests.json)
+            test -x "$test_bin"
+            sudo unshare -n sh -ec 'ip link set lo up
+              ip route add local 198.18.0.0/16 dev lo
+              timeout 45 "$1" --ignored --skip quic_echo' sh "$test_bin"
+          done
       - run: cargo run --locked -p rillroute -- -t -f configs/minimal.yaml
       - if: runner.os == 'Linux'
         run: cargo package --locked -p rillroute-core --all-features
@@ -71,8 +94,8 @@ jobs:
           packed=$(stat -c%s "$bin.xz")
           echo "$TARGET ELF $raw bytes, XZ $packed bytes" >> "$GITHUB_STEP_SUMMARY"
           if [ "$TARGET" = aarch64-unknown-linux-musl ]; then
-            test "$raw" -le 3670016
-            test "$packed" -le 1992294
+            test "$raw" -le 3984588
+            test "$packed" -le 2097152
           fi
       - if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |

@@ -4,3 +4,6 @@ https://github.com/longwudf/rustclash/tree/1b7bb0ccbce27f40887776a83e2114dcfc829
 Host integration reference by longwudf
 https://github.com/longwudf/zteplus-plugin-zteclash/tree/5e4deadbbdaa4c83ece04abfb2e3fedfa9a19a31
 GeoSite data attribution and hashes are in crates/rillroute-core/geosite/.
+QUIC suite integration, RFC vectors and HTTP/3 authentication updates adapted from longwudf
+https://github.com/longwudf/rustclash/tree/e7b3923bdf5e9fa95c26f7bf94c54912367e7c9c
+https://github.com/longwudf/zteplus-plugin-zteclash/tree/2115e41a778cb39e5e1bed0b5dcfa1ed1e7407d3

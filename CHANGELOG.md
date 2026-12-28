@@ -1,5 +1,13 @@
 # RillRoute 版本记录
 
+## v0.2.0
+
+- 增加有界 UDP 会话、SOCKS5 关联和可选 Linux 双栈 TPROXY。Fake-IP 回包保留客户端原始目标。
+- 热重载和智能选优共用出口复核逻辑，保留路径未变的 TCP 与 UDP 流。
+- 使用纯 Rust QUIC 套件，支持 Hysteria2 数据报、TUIC v5 原生数据报及单向流。
+- 控制器支持四种 WebSocket 实时流、精确来源白名单、私网预检和分段读取超时。
+- [构建体积、环回测试和运行边界](docs/phase2.md)
+
 ## v0.1.0
 
 RillRoute 首个独立内核版本提供 Rust 库和轻量 CLI，使用单线程异步运行时和纯 Rust 协议实现。
