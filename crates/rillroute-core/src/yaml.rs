@@ -52,6 +52,7 @@ impl AppConfig {
             if !matches!(
                 k,
                 "mixed-port"
+                    | "tun"
                     | "udp"
                     | "udp-max-sessions"
                     | "udp-timeout"
@@ -159,7 +160,24 @@ impl AppConfig {
         ) {
             return Err("log-level 无效".into());
         }
-        cfg.udp = flag(&v, "udp", false)?;
+        let mut enabled_tun = false;
+        if let Some(t) = v.get("tun") {
+            if !t.is_mapping() {
+                return Err("tun 需要映射".into());
+            }
+            enabled_tun = flag(t, "enable", false)?;
+            if enabled_tun {
+                #[cfg(not(feature = "tun"))]
+                return Err("FeatureDisabled: tun".into());
+                #[cfg(feature = "tun")]
+                {
+                    cfg.tun = Some(
+                        serde_yaml_ng::from_value(t.clone()).map_err(|e| format!("tun: {e}"))?,
+                    );
+                }
+            }
+        }
+        cfg.udp = flag(&v, "udp", enabled_tun)?;
         if let Some(x) = v.get("udp-timeout") {
             cfg.udp_timeout = x.as_u64().ok_or("udp-timeout 无效")?;
         }
@@ -357,7 +375,7 @@ impl AppConfig {
             cfg.sniff.override_destination = flag(s, "override-destination", true)?;
             cfg.sniff.skip_domains = strings(s, "skip-domain")?;
         }
-        if cfg.listeners.is_empty() && cfg.controller.is_none() {
+        if cfg.listeners.is_empty() && cfg.controller.is_none() && !enabled_tun {
             return Err("未配置监听器".into());
         }
         cfg.validate()?;

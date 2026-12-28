@@ -529,6 +529,9 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[cfg(feature = "tun")]
+    #[serde(skip)]
+    pub tun: Option<crate::tun::Options>,
     #[cfg(any(feature = "wireguard", feature = "tun"))]
     #[serde(skip)]
     pub(crate) budget: crate::netstack::Budget,
@@ -603,6 +606,8 @@ impl Default for AppConfig {
         Self {
             #[cfg(any(feature = "wireguard", feature = "tun"))]
             budget: Default::default(),
+            #[cfg(feature = "tun")]
+            tun: None,
             udp: false,
             udp_timeout: 60,
             udp_max_sessions: None,

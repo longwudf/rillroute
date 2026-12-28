@@ -23,6 +23,8 @@ pub mod tls;
 #[cfg(all(target_os = "linux", feature = "tproxy"))]
 mod tproxy;
 pub mod transport;
+#[cfg(feature = "tun")]
+pub mod tun;
 #[cfg(feature = "udp")]
 pub mod udp;
 #[cfg(feature = "yaml")]

@@ -17,10 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
 mod redirect {
     use super::*;
-    use crate::{
-        geosite::is_telegram_ip,
-        netutil::{get_original_dst, sniff_client_hello},
-    };
+    use crate::netutil::get_original_dst;
     pub async fn run_redirect_server(
         listener: TcpListener,
         state: Arc<State>,
@@ -76,117 +73,7 @@ mod redirect {
         } else {
             get_original_dst(&client)?
         };
-        redirect_to(client, peer, orig, state).await
-    }
-
-    async fn redirect_to(
-        mut client: TcpStream,
-        peer: SocketAddr,
-        orig: SocketAddr,
-        state: Arc<State>,
-    ) -> io::Result<()> {
-        if orig.port() == 0 {
-            return Ok(());
-        }
-
-        let client_mac = state.devices.lookup_mac(peer.ip());
-
-        // Resolve Fake-IP (198.18.0.0/16) back to original domain
-        #[cfg(feature = "dns")]
-        let mut fake_ip_pin: Option<std::net::Ipv4Addr> = None;
-        #[cfg(not(feature = "dns"))]
-        let fake_ip_pin: Option<std::net::Ipv4Addr> = None;
-        let mut domain = String::new();
-        let mut via_tag = "透明分流";
-
-        #[cfg(feature = "dns")]
-        if let IpAddr::V4(v4) = orig.ip() {
-            let oct = v4.octets();
-            if oct[0] == 198 && oct[1] == 18 {
-                if let Some(d) = state.dns.fake_pool.lock().unwrap().lookup_and_pin(v4) {
-                    domain = d;
-                    fake_ip_pin = Some(v4);
-                } else {
-                    // Unmapped Fake-IP: reject safely
-                    return Ok(());
-                }
-            } else if is_telegram_ip(orig.ip()) {
-                via_tag = "Telegram IP";
-            }
-        }
-
-        // Ensure Fake-IP unpin on drop
-        #[cfg(feature = "dns")]
-        struct FakeUnpinGuard {
-            state: Arc<State>,
-            ip: Option<std::net::Ipv4Addr>,
-        }
-        #[cfg(feature = "dns")]
-        impl Drop for FakeUnpinGuard {
-            fn drop(&mut self) {
-                if let Some(ip) = self.ip {
-                    self.state.dns.fake_pool.lock().unwrap().unpin(ip);
-                }
-            }
-        }
-        #[cfg(feature = "dns")]
-        let _unpin = FakeUnpinGuard {
-            state: state.clone(),
-            ip: fake_ip_pin,
-        };
-
-        // Retain the original mapping for clients still holding a cached Fake-IP.
-        let mapped_domain = domain.clone();
-
-        // Optional Clash Traffic Sniffing (TLS SNI / HTTP Host)
-        let sniff_cfg = state.current.read().unwrap().config.sniff.clone();
-        let (prefix, sniffed_domain) =
-            if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
-                sniff_client_hello(&mut client, sniff_cfg.sniff_tls, sniff_cfg.sniff_http).await
-            } else {
-                (Vec::new(), None)
-            };
-        if let Some(sd) = sniffed_domain {
-            let skipped = sniff_cfg
-                .skip_domains
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&sd));
-            if !skipped && (domain.is_empty() || sniff_cfg.override_destination) {
-                domain = sd;
-                if fake_ip_pin.is_none() {
-                    via_tag = "嗅探分流";
-                }
-            }
-        }
-
-        if !state.current.read().unwrap().rules.enabled {
-            if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
-                return Ok(());
-            }
-            domain = mapped_domain;
-        }
-        let target = if domain.is_empty() {
-            TargetAddr::Ip(orig)
-        } else {
-            TargetAddr::Domain(domain, orig.port())
-        };
-        let route = FlowRoute {
-            target,
-            original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
-            client: peer.ip(),
-            source_port: peer.port(),
-            destination_ip: Some(orig.ip()),
-            udp: false,
-            mac: client_mac,
-            transparent: true,
-        };
-        forward_tcp(
-            PrefixedStream::new(client, prefix),
-            state,
-            route,
-            Protocol::Redirect(via_tag),
-        )
-        .await
+        redirect_to(client, peer, orig, false, state).await
     }
 }
 #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
@@ -547,8 +434,130 @@ impl FlowRoute {
     }
 }
 
+#[cfg(any(
+    feature = "tun",
+    all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+))]
+use crate::{geosite::is_telegram_ip, netutil::sniff_client_hello};
+#[cfg(any(
+    feature = "tun",
+    all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+))]
+pub(crate) async fn redirect_to(
+    mut client: impl AsyncRead + AsyncWrite + Send + Unpin,
+    peer: SocketAddr,
+    orig: SocketAddr,
+    tun: bool,
+    state: Arc<State>,
+) -> io::Result<()> {
+    if orig.port() == 0 {
+        return Ok(());
+    }
+
+    let client_mac = state.devices.lookup_mac(peer.ip());
+
+    // Resolve Fake-IP (198.18.0.0/16) back to original domain
+    #[cfg(feature = "dns")]
+    let mut fake_ip_pin: Option<std::net::Ipv4Addr> = None;
+    #[cfg(not(feature = "dns"))]
+    let fake_ip_pin: Option<std::net::Ipv4Addr> = None;
+    let mut domain = String::new();
+    let mut via_tag = "透明分流";
+
+    #[cfg(feature = "dns")]
+    if let IpAddr::V4(v4) = orig.ip() {
+        let oct = v4.octets();
+        if oct[0] == 198 && oct[1] == 18 {
+            if let Some(d) = state.dns.fake_pool.lock().unwrap().lookup_and_pin(v4) {
+                domain = d;
+                fake_ip_pin = Some(v4);
+            } else {
+                // Unmapped Fake-IP: reject safely
+                return Ok(());
+            }
+        } else if is_telegram_ip(orig.ip()) {
+            via_tag = "Telegram IP";
+        }
+    }
+
+    // Ensure Fake-IP unpin on drop
+    #[cfg(feature = "dns")]
+    struct FakeUnpinGuard {
+        state: Arc<State>,
+        ip: Option<std::net::Ipv4Addr>,
+    }
+    #[cfg(feature = "dns")]
+    impl Drop for FakeUnpinGuard {
+        fn drop(&mut self) {
+            if let Some(ip) = self.ip {
+                self.state.dns.fake_pool.lock().unwrap().unpin(ip);
+            }
+        }
+    }
+    #[cfg(feature = "dns")]
+    let _unpin = FakeUnpinGuard {
+        state: state.clone(),
+        ip: fake_ip_pin,
+    };
+
+    // Retain the original mapping for clients still holding a cached Fake-IP.
+    let mapped_domain = domain.clone();
+
+    // Optional Clash Traffic Sniffing (TLS SNI / HTTP Host)
+    let sniff_cfg = state.current.read().unwrap().config.sniff.clone();
+    let (prefix, sniffed_domain) =
+        if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
+            sniff_client_hello(&mut client, sniff_cfg.sniff_tls, sniff_cfg.sniff_http).await
+        } else {
+            (Vec::new(), None)
+        };
+    if let Some(sd) = sniffed_domain {
+        let skipped = sniff_cfg
+            .skip_domains
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&sd));
+        if !skipped && (domain.is_empty() || sniff_cfg.override_destination) {
+            domain = sd;
+            if fake_ip_pin.is_none() {
+                via_tag = "嗅探分流";
+            }
+        }
+    }
+
+    if !state.current.read().unwrap().rules.enabled {
+        if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
+            return Ok(());
+        }
+        domain = mapped_domain;
+    }
+    let target = if domain.is_empty() {
+        TargetAddr::Ip(orig)
+    } else {
+        TargetAddr::Domain(domain, orig.port())
+    };
+    let route = FlowRoute {
+        target,
+        original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
+        client: peer.ip(),
+        source_port: peer.port(),
+        destination_ip: Some(orig.ip()),
+        udp: false,
+        mac: client_mac,
+        transparent: true,
+    };
+    forward_tcp(
+        PrefixedStream::new(client, prefix),
+        state,
+        route,
+        Protocol::Redirect(if tun { "Tun" } else { via_tag }),
+    )
+    .await
+}
 enum Protocol {
-    #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
+    #[cfg(any(
+        feature = "tun",
+        all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+    ))]
     Redirect(&'static str),
     Socks,
     Connect,
@@ -566,7 +575,10 @@ where
 {
     let mut route = route;
     let via = match protocol {
-        #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
+        #[cfg(any(
+            feature = "tun",
+            all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+        ))]
         Protocol::Redirect(tag) => tag,
         Protocol::Socks => "SOCKS5 代理",
         Protocol::Connect => "HTTP CONNECT",
@@ -605,9 +617,12 @@ where
                 _ => {
                     state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
                     let error: &[u8] = match protocol {
-                        #[cfg(all(
-                            target_os = "linux",
-                            any(feature = "redirect", feature = "tproxy")
+                        #[cfg(any(
+                            feature = "tun",
+                            all(
+                                target_os = "linux",
+                                any(feature = "redirect", feature = "tproxy")
+                            )
                         ))]
                         Protocol::Redirect(_) => return Ok(()),
                         Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
@@ -617,7 +632,10 @@ where
                 }
             };
         match protocol {
-            #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
+            #[cfg(any(
+                feature = "tun",
+                all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+            ))]
             Protocol::Redirect(_) => {}
             Protocol::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
             Protocol::Connect => {

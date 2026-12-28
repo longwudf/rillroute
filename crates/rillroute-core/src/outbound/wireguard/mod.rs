@@ -200,7 +200,7 @@ impl WireGuard {
         });
         let driver = Driver {
             stack,
-            path,
+            path: path.into(),
             session,
             previous: None,
             pending: None,
@@ -333,7 +333,7 @@ async fn handshake(id: &Identity, path: &dyn UdpSession) -> io::Result<Session> 
 }
 struct Driver {
     stack: Stack,
-    path: Box<dyn UdpSession>,
+    path: Arc<dyn UdpSession>,
     session: Session,
     previous: Option<Session>,
     pending: Option<Pending>,
@@ -354,6 +354,9 @@ impl Driver {
         let mut last_data = Instant::now();
         let mut response_due = None;
         let wake = self.stack.sockets.notify.clone();
+        // A relay can frame UDP on a byte stream. Preserve partial reads across timer ticks.
+        let path = self.path.clone();
+        let mut receive = path.recv();
         loop {
             if self.session.expired() {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -395,7 +398,8 @@ impl Driver {
             _=wake.notified()=>{},
             _=tokio::time::sleep(delay)=>{},
             p=rx.recv(),if !rx.is_closed()=>{if let Some(p)=p{self.send(p).await?;last_data=Instant::now()}},
-            r=self.path.recv()=>{
+            r=&mut receive=>{
+            receive=path.recv();
             let r=r?;
             if let Some(p)=&mut self.pending{
             if let Some(s)=self.identity.complete(p,&r){self.previous=Some(std::mem::replace(&mut self.session,s));self.pending=None;self.send(vec![]).await?;continue}

@@ -23,6 +23,8 @@ use tokio::{
 type Key = (Listener, SocketAddr);
 type Result<T> = std::result::Result<T, String>;
 pub struct EngineBuilder {
+    #[cfg(feature = "tun")]
+    tun_device: Option<Box<dyn crate::tun::PacketDevice>>,
     cfg: Config,
     upstream: SocketAddr,
     slots: usize,
@@ -34,6 +36,8 @@ pub struct Engine(EngineBuilder, Snapshot);
 #[derive(Clone)]
 pub struct EngineHandle(Arc<Inner>);
 struct Inner {
+    #[cfg(feature = "tun")]
+    tun: Mutex<Option<Job>>,
     state: Arc<State>,
     tasks: Mutex<HashMap<Key, Service>>,
     upstream: SocketAddr,
@@ -61,6 +65,8 @@ impl Drop for Inner {
 impl Engine {
     pub fn builder(cfg: Config) -> EngineBuilder {
         EngineBuilder {
+            #[cfg(feature = "tun")]
+            tun_device: None,
             cfg,
             upstream: "1.1.1.1:53".parse().unwrap(),
             slots: 160,
@@ -102,6 +108,27 @@ impl Engine {
         for k in keys {
             sockets.push((k, bind(k).await?))
         }
+        #[cfg(feature = "tun")]
+        let tun = {
+            let cfg = state.current.read().unwrap().config.tun.clone();
+            if let Some(t) = cfg {
+                let device = match b.tun_device {
+                    Some(d) => d,
+                    None => crate::tun::open(&t).map_err(|e| format!("TUN: {e}"))?,
+                };
+                let st = state.clone();
+                Some(Job(tokio::spawn(tls::ROOTS.scope(
+                    b.roots.clone(),
+                    async move {
+                        if let Err(e) = crate::tun::run(device, t, st.clone()).await {
+                            st.telemetry.log("错误", "TUN", &e.to_string())
+                        }
+                    },
+                ))))
+            } else {
+                None
+            }
+        };
         let mut tasks = HashMap::new();
         for (k, s) in sockets {
             tasks.insert(k, serve(k, s, state.clone(), b.roots.clone()));
@@ -180,6 +207,8 @@ impl Engine {
                     },
                 )));
                 Inner {
+                    #[cfg(feature = "tun")]
+                    tun: Mutex::new(tun),
                     refresh,
                     slots: b.slots as u32,
                     state,
@@ -193,6 +222,11 @@ impl Engine {
     }
 }
 impl EngineBuilder {
+    #[cfg(feature = "tun")]
+    pub fn tun_device(mut self, device: impl crate::tun::PacketDevice + 'static) -> Self {
+        self.tun_device = Some(Box::new(device));
+        self
+    }
     pub fn upstream(mut self, addr: SocketAddr) -> Self {
         self.upstream = addr;
         self
@@ -246,6 +280,10 @@ fn prepare(mut cfg: Config, upstream: SocketAddr) -> Result<Snapshot> {
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        #[cfg(feature = "tun")]
+        if let Some(t) = &self.tun {
+            t.validate()?;
+        }
         #[cfg(feature = "yaml")]
         if self.standard {
             crate::yaml::validate(self)?;
@@ -393,6 +431,17 @@ impl EngineHandle {
     }
     pub async fn healthy(&self) -> bool {
         let tasks = self.0.tasks.lock().await;
+        #[cfg(feature = "tun")]
+        if self
+            .0
+            .tun
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|j| j.0.is_finished())
+        {
+            return false;
+        }
         if *self.0.state.stop.borrow() || self.0.timer.0.is_finished() {
             return false;
         }
@@ -410,6 +459,11 @@ impl EngineHandle {
         self.0.state.stop.send_replace(true);
         #[cfg(feature = "udp")]
         self.0.state.nat.clear();
+        #[cfg(feature = "tun")]
+        if let Some(mut t) = self.0.tun.lock().await.take() {
+            t.0.abort();
+            let _ = (&mut t.0).await;
+        }
         self.0.timer.0.abort();
         self.0.refresh.0.abort();
         for (_, mut service) in tasks.drain() {
@@ -450,6 +504,10 @@ impl EngineHandle {
             c.budget = st.current.read().unwrap().config.budget.clone();
             c
         };
+        #[cfg(feature = "tun")]
+        if cfg.tun != st.current.read().unwrap().config.tun {
+            return Err("TUN 设备参数变化需要重启".into());
+        }
         let next = prepare(cfg, self.0.upstream)?;
         let mut pending = Vec::new();
         for &k in &next.config.listeners {

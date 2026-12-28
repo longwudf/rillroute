@@ -483,7 +483,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 /// Peek the initial payload on a TCP connection to sniff TLS SNI or HTTP Host header.
 pub async fn sniff_client_hello(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     sniff_tls: bool,
     sniff_http: bool,
 ) -> (Vec<u8>, Option<String>) {

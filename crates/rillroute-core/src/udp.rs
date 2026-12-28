@@ -171,6 +171,8 @@ pub(crate) struct Nat {
     seq: AtomicU64,
 }
 pub(crate) enum ReturnPath {
+    #[cfg(feature = "tun")]
+    Tun(mpsc::Sender<Vec<u8>>, usize),
     Socks(Arc<UdpSocket>),
     #[cfg(all(target_os = "linux", feature = "tproxy"))]
     Transparent(Option<Arc<UdpSocket>>),
@@ -184,6 +186,14 @@ impl ReturnPath {
                     return Err(invalid());
                 };
                 crate::tproxy::reply(socket, addr, key.client, data).await?;
+            }
+            #[cfg(feature = "tun")]
+            Self::Tun(tx, mtu) => {
+                let TargetAddr::Ip(addr) = key.original else {
+                    return Err(invalid());
+                };
+                tx.try_send(crate::netstack::datagram(addr, key.client, data, *mtu)?)
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
             }
             Self::Socks(sock) => {
                 sock.send_to(&socks_frame(&key.original, data), key.client)
@@ -338,7 +348,13 @@ impl Association {
         route.udp = true;
         route.destination_ip = key.original.ip();
         route.transparent = !matches!(path, ReturnPath::Socks(_));
-        let via = if route.transparent {
+        #[cfg(feature = "tun")]
+        let tun = matches!(path, ReturnPath::Tun(..));
+        #[cfg(not(feature = "tun"))]
+        let tun = false;
+        let via = if tun {
+            "Tun"
+        } else if route.transparent {
             "TProxy"
         } else {
             "Socks5"

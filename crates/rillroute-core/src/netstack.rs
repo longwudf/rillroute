@@ -173,6 +173,7 @@ impl phy::Device for Device {
     }
 }
 struct Entry {
+    expired: Arc<Notify>,
     h: SocketHandle,
     _permit: OwnedSemaphorePermit,
     done: bool,
@@ -263,7 +264,10 @@ impl Stack {
                     },
                 )
             {
-                s.abort()
+                s.abort();
+                e.expired.notify_one();
+                set.remove(e.h);
+                return false;
             }
             if e.done && (!s.is_open() || e.last.elapsed() >= Duration::from_secs(15)) {
                 set.remove(e.h);
@@ -322,7 +326,9 @@ impl Sockets {
                 .map_err(|_| io::ErrorKind::InvalidInput)?
         }
         let h = inner.set.add(s);
+        let expired = Arc::new(Notify::new());
         inner.entries.push(Entry {
+            expired: expired.clone(),
             h,
             _permit: permit,
             done: false,
@@ -332,12 +338,14 @@ impl Sockets {
         });
         self.notify.notify_one();
         Ok(Stream {
+            expired,
             h,
             sockets: self.clone(),
         })
     }
 }
 pub struct Stream {
+    pub expired: Arc<Notify>,
     h: SocketHandle,
     sockets: Sockets,
 }
@@ -347,7 +355,12 @@ impl Stream {
         f: impl FnOnce(&mut tcp::Socket) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let mut i = self.sockets.inner.lock().unwrap();
-        if i.closed {
+        if i.closed
+            || !i
+                .entries
+                .iter()
+                .any(|e| Arc::ptr_eq(&e.expired, &self.expired))
+        {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let p = f(i.set.get_mut(self.h));
@@ -379,6 +392,13 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         let mut i = self.sockets.inner.lock().unwrap();
+        if !i
+            .entries
+            .iter()
+            .any(|e| Arc::ptr_eq(&e.expired, &self.expired))
+        {
+            return;
+        }
         i.set.get_mut::<tcp::Socket>(self.h).close();
         let e = i.entries.iter_mut().find(|e| e.h == self.h).unwrap();
         e.done = true;
@@ -454,7 +474,18 @@ mod tests {
         let add = |p| stack.sockets.add((ip, p).into(), (ip, 1234).into(), true);
         let sockets = (1..=32).map(|p| add(p).unwrap()).collect::<Vec<_>>();
         assert!(add(33).is_err());
+        for e in &mut stack.sockets.inner.lock().unwrap().entries {
+            e.last -= Duration::from_secs(301)
+        }
+        stack.poll(None);
+        assert_eq!(budget.slots.available_permits(), 32);
+        let replacement = stack
+            .sockets
+            .add((ip, 1).into(), (ip, 1234).into(), true)
+            .unwrap();
         drop(sockets);
+        assert_eq!(budget.slots.available_permits(), 31);
+        drop(replacement);
         stack.poll(None);
         assert_eq!(budget.slots.available_permits(), 32);
     }
