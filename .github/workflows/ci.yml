@@ -39,7 +39,8 @@ jobs:
         env:
           RILLROUTE_LONG_WS: "1"
         run: |
-          set -euo pipefail
+          # macOS ships Bash 3.2, where an empty array is unset under nounset.
+          set -eo pipefail
           for mode in default full minimal reality vision wireguard tun wireguard,tun yaml,dns yaml,udp yaml,reality yaml,vision yaml,wireguard yaml,tun,dns yaml,udp,reality,vision; do
             args=(--no-default-features)
             case "$mode" in
