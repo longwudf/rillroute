@@ -10,7 +10,7 @@
 - mode 支持 rule、global 和 direct。规则按声明顺序匹配，未命中时直连。global 默认选择首个策略组，未配置组时使用 DIRECT。建议明确设置 MATCH。log-level 可用 debug、info、warning、error、silent，当前仅保存该设置，诊断错误由 CLI 输出。
 - proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic、wireguard。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。QUIC 出站可承载 TCP 和 UDP。
 - proxy-groups 支持 select、url-test、fallback、load-balance。测速和订阅地址会产生外部网络请求。rules 支持域名、IP 网段、端口、GeoSite、GEOIP、RULE-SET、MATCH 等。GEOIP 仅含内置的 PRIVATE、LAN、TELEGRAM 和精简 CN IPv4 范围。
-- rule-providers 使用 file + path 或 http + HTTPS URL，支持 domain、ipcidr、classical 的文本或 YAML payload。文件相对主配置解析。远程规则集启动时加载，失败会阻止发布候选配置，更新间隔按整小时处理。外部二进制 MRS 提供器尚未接入。内置 GeoSite 从核心库中的快照按需解码。
+- rule-providers 使用 file + path 或 http + HTTPS URL，支持 domain、ipcidr、classical 的文本或 YAML payload。文件相对主配置解析。远程规则集按整小时异步更新。首次下载前没有命中的规则会继续向后匹配，请设置安全的兜底策略。外部二进制 MRS 提供器尚未接入。内置 GeoSite 从核心库中的快照按需解码。
 - dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，透明部署需配合 Linux REDIRECT 或 TPROXY 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp://、tls:// 或 https:// 地址。nameserver-policy 每个匹配模式指定一个字符串上游。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
 
 ## 外部控制
@@ -21,6 +21,8 @@
 |---|---|---|
 |GET|/version、/health|版本及监听器健康|
 |GET|/configs、/rules、/providers/rules|运行摘要|
+|PUT|/providers/rules/{name}|刷新 HTTPS 规则集并通知缓存宿主|
+|POST|/cache/fakeip/flush|清理 DNS 与未固定的 Fake-IP 缓存|
 |GET|/proxies、/proxies/{name}、/proxies/{name}/delay?url=…|节点、策略组与延迟|
 |PUT|/proxies/{name}|请求体示例 `{"name":"DIRECT"}`|
 |PATCH|/configs|仅修改内存中的模式，例 `{"mode":"rule"}`|
@@ -82,3 +84,23 @@ external-controller-cors:
 - 控制器沿用现有鉴权。`POST /cache/fakeip/flush` 需要 dns 功能，返回 `cache`、`fakeip` 及总数 `flushed`。活跃连接固定的映射保留。
 - `PUT /providers/rules/{name}` 接受 URL 编码的已配置规则集名称。仅刷新 HTTPS 来源，下载限时 15 秒，成功后重评估连接并返回 `closed`。并发重载导致快照变化时应重新请求。
 - Rust 嵌入配置的 `dialer_proxy` 可引用由具体节点组成的单选策略组。组成员切换会沿中继链传播。此用法不扩展 YAML 的中继范围。
+
+## 规则集调度与离线缓存
+
+~~~yaml
+rule-providers:
+  domains:
+    type: http
+    behavior: domain
+    url: https://rules.example.org/domains.yaml
+    interval: 21600
+rules:
+  - RULE-SET,domains,REJECT
+  - MATCH,DIRECT
+~~~
+
+将示例地址换成可信 HTTPS 来源。YAML 的 interval 单位为秒，向下折算为整小时，限制为 1 至 168 小时，默认 24 小时。Rust 配置使用 interval_hours。引擎启动和配置重载后立即检查，此后每轮结束等待 60 秒。按配置顺序单并发刷新，失败后按 60、120、240 秒递增，最高为刷新间隔。调度时间受下载时长影响。失败保留当前快照，重载取消先前的后台计划，关停终止调度。只有快照仍有效且规则解析成功时才发布并重评估连接。
+
+CLI 在 -d DIR 指定的 providers 子目录按名称、URL 和行为的 SHA-256 索引文件。规则正文上限 2 MiB，另有 40 字节时间戳和 SHA-256 校验头。同目录临时文件同步后以 rename 替换旧文件。坏文件、过期缓存和未来时间戳会被忽略。请将目录限制为运行账户独占。换源后无用的旧文件可在停机时清理。写入失败记入日志，不回滚已生效的内存规则。缓存不提供来源签名。
+
+嵌入方可在启动或重载前填充 local_providers 与 updated_at，使用 EngineBuilder::provider_cache 注册 host::ProviderCache。回调在阻塞工作线程执行，核心库不会自行写入磁盘。

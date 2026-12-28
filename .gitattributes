@@ -11,3 +11,6 @@
 *.mrs binary linguist-vendored=true
 Cargo.lock text eol=lf linguist-generated=true
 examples/** linguist-documentation=true
+
+packaging/** text eol=lf linguist-vendored=true
+scripts/** text eol=lf linguist-vendored=true

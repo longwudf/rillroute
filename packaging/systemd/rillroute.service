@@ -1,0 +1,33 @@
+[Unit]
+Description=RillRoute
+After=network.target
+
+[Service]
+User=rillroute
+Group=rillroute
+StateDirectory=rillroute
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rillroute
+ExecStart=/usr/bin/rillroute -d /var/lib/rillroute -f /etc/rillroute/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+# For transparent sockets or creating TUN, add CAP_NET_ADMIN to both
+# CapabilityBoundingSet and AmbientCapabilities in a drop-in.
+# For TUN also set PrivateDevices=no and DeviceAllow=/dev/net/tun rw.
+
+[Install]
+WantedBy=multi-user.target

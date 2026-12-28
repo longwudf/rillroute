@@ -30,6 +30,7 @@ pub struct EngineBuilder {
     slots: usize,
     devices: Arc<dyn DeviceResolver>,
     reporter: Arc<dyn HostReporter>,
+    cache: Option<Arc<dyn ProviderCache>>,
     roots: Arc<rustls::RootCertStore>,
 }
 pub struct Engine(EngineBuilder, Snapshot);
@@ -44,7 +45,10 @@ struct Inner {
     roots: Arc<rustls::RootCertStore>,
     slots: u32,
     timer: Job,
-    refresh: Job,
+    refresh: Mutex<Job>,
+    cache: Option<Arc<dyn ProviderCache>>,
+    provider_lock: Mutex<()>,
+    reset: tokio::sync::watch::Sender<()>,
 }
 struct Job(JoinHandle<()>);
 impl Drop for Job {
@@ -72,20 +76,12 @@ impl Engine {
             slots: 160,
             devices: Arc::new(NoHost),
             reporter: Arc::new(NoHost),
+            cache: None,
             roots: tls::root_store(),
         }
     }
     pub async fn start(self) -> Result<EngineHandle> {
-        let Engine(b, mut snap) = self;
-        if tls::ROOTS
-            .scope(
-                b.roots.clone(),
-                update_sources(&mut snap.config, b.upstream, &snap.proxies, false),
-            )
-            .await?
-        {
-            snap = prepare(snap.config, b.upstream)?;
-        }
+        let Engine(b, snap) = self;
         let keys = snap.config.listeners.clone();
         #[cfg(feature = "dns")]
         let dns = Arc::new(crate::dns::DnsServerState::new(
@@ -175,50 +171,41 @@ impl Engine {
                 }
             },
         )));
-        Ok(EngineHandle(Arc::new_cyclic(
-            |weak: &std::sync::Weak<Inner>| {
-                let weak = weak.clone();
-                let refresh = Job(tokio::spawn(tls::ROOTS.scope(
-                    b.roots.clone(),
-                    async move {
-                        loop {
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                            let Some(inner) = weak.upgrade() else { break };
-                            let h = EngineHandle(inner);
-                            let (mut cfg, pm) = {
-                                let s = h.0.state.current.read().unwrap();
-                                if !s.config.rules.providers.iter().any(|p| !p.url.is_empty())
-                                    && !s.config.sources.iter().any(|s| !s.url.is_empty())
-                                {
-                                    continue;
-                                }
-                                (s.config.clone(), s.proxies.clone())
-                            };
-                            let result =
-                                match update_sources(&mut cfg, h.0.upstream, &pm, true).await {
-                                    Ok(true) => h.publish(cfg, Some(&pm)).await,
-                                    Ok(false) => continue,
-                                    Err(e) => Err(e),
-                                };
-                            if let Err(e) = result {
-                                h.telemetry().log("错误", "定时更新", &e)
-                            }
+        let handle = EngineHandle(Arc::new_cyclic(|weak: &std::sync::Weak<Inner>| {
+            let weak = weak.clone();
+            let (reset, mut rx) = tokio::sync::watch::channel(());
+            let refresh = Job(tokio::spawn(tls::ROOTS.scope(
+                b.roots.clone(),
+                async move {
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = rx.changed() => if changed.is_err() {return},
+                            () = schedule(&weak) => return,
                         }
-                    },
-                )));
-                Inner {
-                    #[cfg(feature = "tun")]
-                    tun: Mutex::new(tun),
-                    refresh,
-                    slots: b.slots as u32,
-                    state,
-                    tasks: Mutex::new(tasks),
-                    upstream: b.upstream,
-                    roots: b.roots,
-                    timer,
-                }
-            },
-        )))
+                    }
+                },
+            )));
+            Inner {
+                #[cfg(feature = "tun")]
+                tun: Mutex::new(tun),
+                refresh: Mutex::new(refresh),
+                reset,
+                cache: b.cache,
+                provider_lock: Mutex::new(()),
+                slots: b.slots as u32,
+                state,
+                tasks: Mutex::new(tasks),
+                upstream: b.upstream,
+                roots: b.roots,
+                timer,
+            }
+        }));
+        handle.0.reset.send_replace(());
+        Ok(handle)
     }
 }
 impl EngineBuilder {
@@ -237,6 +224,10 @@ impl EngineBuilder {
     }
     pub fn devices(mut self, d: Arc<dyn DeviceResolver>) -> Self {
         self.devices = d;
+        self
+    }
+    pub fn provider_cache(mut self, cache: Arc<dyn ProviderCache>) -> Self {
+        self.cache = Some(cache);
         self
     }
     pub fn reporter(mut self, r: Arc<dyn HostReporter>) -> Self {
@@ -465,7 +456,9 @@ impl EngineHandle {
             let _ = (&mut t.0).await;
         }
         self.0.timer.0.abort();
-        self.0.refresh.0.abort();
+        let mut refresh = self.0.refresh.lock().await;
+        refresh.0.abort();
+        let _ = (&mut refresh.0).await;
         for (_, mut service) in tasks.drain() {
             service.job.0.abort();
             let _ = (&mut service.job.0).await;
@@ -479,14 +472,7 @@ impl EngineHandle {
 }
 
 impl EngineHandle {
-    pub async fn reload(&self, mut cfg: Config) -> Result<usize> {
-        cfg.validate()?;
-        tls::ROOTS
-            .scope(
-                self.0.roots.clone(),
-                update_sources(&mut cfg, self.0.upstream, &self.proxies(), false),
-            )
-            .await?;
+    pub async fn reload(&self, cfg: Config) -> Result<usize> {
         self.publish(cfg, None).await
     }
     #[cfg(feature = "dns")]
@@ -495,6 +481,7 @@ impl EngineHandle {
     }
 
     pub async fn refresh_rule_provider(&self, name: &str) -> Result<usize> {
+        let _guard = self.0.provider_lock.lock().await;
         let (mut cfg, pm) = {
             let snap = self.0.state.current.read().unwrap();
             (snap.config.clone(), snap.proxies.clone())
@@ -523,17 +510,26 @@ impl EngineHandle {
         .map_err(|_| "刷新超时")?
         .map_err(|_| "规则集下载失败")?;
         let text = String::from_utf8(raw).map_err(|_| "规则集编码无效")?;
-        cfg.local_providers.insert(name.to_owned(), text.into());
-        cfg.rules
+        let text: Arc<str> = text.into();
+        cfg.local_providers.insert(name.to_owned(), text.clone());
+        let provider = cfg
+            .rules
             .providers
             .iter_mut()
             .find(|p| p.name == name)
-            .unwrap()
-            .updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        self.publish(cfg, Some(&pm)).await
+            .unwrap();
+        provider.updated_at = unix_time();
+        let metadata = provider.clone();
+        let closed = self.publish(cfg, Some(&pm)).await?;
+        if let Some(cache) = self.0.cache.clone() {
+            if !matches!(
+                tokio::task::spawn_blocking(move || cache.store(&metadata, &text)).await,
+                Ok(Ok(()))
+            ) {
+                self.telemetry().log("错误", "规则集缓存", "持久化失败");
+            }
+        }
+        Ok(closed)
     }
     async fn publish(&self, cfg: Config, expected: Option<&Arc<ProxyManager>>) -> Result<usize> {
         let mut tasks = self.0.tasks.lock().await;
@@ -642,6 +638,9 @@ impl EngineHandle {
             st.nat.clear();
         }
         *old = next;
+        if expected.is_none() {
+            self.0.reset.send_replace(());
+        }
         self.telemetry().set_enabled(old.config.enabled);
         let count =
             self.telemetry()
@@ -671,70 +670,124 @@ impl EngineHandle {
     }
 }
 
-// Downloads run outside the publication lock. A stale background refresh cannot
-// replace a newer user configuration.
-async fn update_sources(
-    cfg: &mut Config,
-    upstream: SocketAddr,
-    pm: &ProxyManager,
-    periodic: bool,
-) -> Result<bool> {
-    use crate::sub;
-    let now = std::time::SystemTime::now()
+fn unix_time() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64;
+        .as_secs() as i64
+}
+
+#[derive(Default)]
+struct Retry {
+    delay: u64,
+    until: Option<tokio::time::Instant>,
+}
+impl Retry {
+    fn fail(&mut self, hours: u32) {
+        self.delay = (self.delay * 2).max(60).min(u64::from(hours.max(1)) * 3600);
+        self.until = Some(tokio::time::Instant::now() + Duration::from_secs(self.delay));
+    }
+}
+fn due(cfg: &Config, now: i64, retries: &HashMap<String, Retry>) -> Vec<String> {
+    cfg.rules
+        .providers
+        .iter()
+        .filter(|p| {
+            p.url.starts_with("https://")
+                && (!cfg.local_providers.contains_key(&p.name)
+                    || now.saturating_sub(p.updated_at)
+                        >= i64::from(p.interval_hours.max(1)) * 3600)
+                && retries
+                    .get(&p.name)
+                    .and_then(|r| r.until)
+                    .is_none_or(|t| tokio::time::Instant::now() >= t)
+        })
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+// Dropping this future on reload cancels in-flight downloads and resets all deadlines.
+async fn schedule(weak: &std::sync::Weak<Inner>) {
+    let mut retries = HashMap::new();
+    let mut first = true;
+    loop {
+        {
+            let Some(inner) = weak.upgrade() else { return };
+            let h = EngineHandle(inner);
+            let names = due(
+                &h.0.state.current.read().unwrap().config,
+                unix_time(),
+                &retries,
+            );
+            for name in names {
+                if let Err(e) = h.refresh_rule_provider(&name).await {
+                    let snap = h.0.state.current.read().unwrap();
+                    if let Some(p) = snap.config.rules.providers.iter().find(|p| p.name == name) {
+                        retries.entry(name).or_default().fail(p.interval_hours);
+                    }
+                    h.telemetry().log("错误", "规则集更新", &e);
+                } else {
+                    retries.remove(&name);
+                }
+            }
+            if !first {
+                let sources = {
+                    let s = h.0.state.current.read().unwrap();
+                    s.config
+                        .sources
+                        .iter()
+                        .any(|s| !s.url.is_empty())
+                        .then(|| (s.config.clone(), s.proxies.clone()))
+                };
+                if let Some((mut cfg, pm)) = sources {
+                    let result = match update_sources(&mut cfg, h.0.upstream, &pm).await {
+                        Ok(true) => h.publish(cfg, Some(&pm)).await.map(|_| ()),
+                        Ok(false) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        h.telemetry().log("错误", "定时更新", &e)
+                    }
+                }
+            }
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+async fn update_sources(cfg: &mut Config, upstream: SocketAddr, pm: &ProxyManager) -> Result<bool> {
+    use crate::sub;
+    let now = unix_time();
     let mut changed = false;
-    for p in &mut cfg.rules.providers {
-        if p.url.is_empty()
-            || (cfg.local_providers.contains_key(&p.name)
-                && (!periodic
-                    || now.saturating_sub(p.updated_at) < i64::from(p.interval_hours) * 3600))
+    for src in &mut cfg.sources {
+        if src.url.is_empty()
+            || src.interval_hours == 0
+            || now.saturating_sub(src.updated_at) < i64::from(src.interval_hours) * 3600
         {
             continue;
         }
-        let opts = crate::config::DownloadOptions {
-            follow_https: true,
-            user_agent: cfg.global_ua.clone(),
-            ..Default::default()
-        };
-        let url = sub::apply_github_proxy(&p.url, &cfg.github_proxy);
-        let (raw, _) = sub::fetch_https(&url, &opts, upstream, None).await?;
-        let text = String::from_utf8(raw).map_err(|_| "规则集编码无效")?;
-        cfg.local_providers.insert(p.name.clone(), text.into());
-        p.updated_at = now;
-        changed = true;
-    }
-    if periodic {
-        for src in &mut cfg.sources {
-            if src.url.is_empty()
-                || src.interval_hours == 0
-                || now.saturating_sub(src.updated_at) < i64::from(src.interval_hours) * 3600
-            {
-                continue;
-            }
-            let via = src
-                .options
-                .via_proxy
-                .then(|| pm.resolve(&cfg.default_group, "").0);
-            let (raw, usage) =
-                sub::fetch_https(&src.url, &src.options, upstream, via.as_deref()).await?;
-            let (mut nodes, _) = sub::filter_nodes_by_regex(
-                sub::parse_subscription_content(&raw)?.nodes,
-                &src.include_filter,
-                &src.exclude_filter,
-            );
-            if nodes.is_empty() {
-                return Err("订阅没有可用节点".into());
-            }
-            for node in &mut nodes {
-                node.source_id = Some(src.id.clone())
-            }
-            src.nodes = nodes;
-            src.usage = usage;
-            src.updated_at = now;
-            changed = true;
+        let via = src
+            .options
+            .via_proxy
+            .then(|| pm.resolve(&cfg.default_group, "").0);
+        let (raw, usage) =
+            sub::fetch_https(&src.url, &src.options, upstream, via.as_deref()).await?;
+        let (mut nodes, _) = sub::filter_nodes_by_regex(
+            sub::parse_subscription_content(&raw)?.nodes,
+            &src.include_filter,
+            &src.exclude_filter,
+        );
+        if nodes.is_empty() {
+            return Err("订阅没有可用节点".into());
         }
+        for node in &mut nodes {
+            node.source_id = Some(src.id.clone())
+        }
+        src.nodes = nodes;
+        src.usage = usage;
+        src.updated_at = now;
+        changed = true;
     }
     Ok(changed)
 }
@@ -746,6 +799,65 @@ mod tests {
         inbound::FlowRoute,
         netutil::TargetAddr,
     };
+    #[tokio::test(start_paused = true)]
+    async fn provider_deadlines_and_reload() {
+        let mut cfg = Config::default();
+        let p = crate::config::RuleProviderConfig {
+            name: "list".into(),
+            url: "https://127.0.0.1/rules".into(),
+            behavior: "domain".into(),
+            interval_hours: 1,
+            updated_at: 100,
+            count: 0,
+        };
+        cfg.rules.providers.push(p);
+        cfg.local_providers
+            .insert("list".into(), "payload:\n  - example.org\n".into());
+        assert!(due(&cfg, 3699, &HashMap::new()).is_empty());
+        assert_eq!(due(&cfg, 3700, &HashMap::new()), ["list"]);
+        let mut retry = Retry::default();
+        for delay in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            retry.fail(1);
+            assert_eq!(retry.delay, delay);
+        }
+        cfg.local_providers.clear();
+        // Loopback is rejected by the HTTPS policy before connecting.
+        let h = Engine::builder(cfg.clone())
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let tick = |seconds| async move {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tick(0).await;
+        let failures = || {
+            h.telemetry()
+                .get_events(0)
+                .iter()
+                .filter(|e| e.stage == "规则集更新")
+                .count()
+        };
+        assert_eq!(failures(), 1);
+        tick(60).await;
+        assert_eq!(failures(), 2);
+        tick(60).await;
+        assert_eq!(failures(), 2);
+        h.reload(Config::default()).await.unwrap();
+        tick(0).await;
+        tick(120).await;
+        assert_eq!(failures(), 2);
+        h.reload(cfg).await.unwrap();
+        tick(0).await;
+        assert_eq!(failures(), 3);
+        h.shutdown().await;
+        tick(120).await;
+        assert_eq!(failures(), 3);
+    }
     // Exercise real mixed listeners and hot reload. Only the dial destination
     // is synthetic; this test transport never resolves or opens any socket.
     #[cfg(feature = "yaml")]

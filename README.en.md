@@ -1,5 +1,7 @@
 # RillRoute
 
+Version 0.5.0 adds scheduled HTTPS rule updates with backoff, atomic disk caching and offline reloads. The release includes OpenWrt ipk and APK v3 packages for three architectures. See [service and container deployment](docs/deployment.md) and [reproducible peer tests and version limits](docs/interop.md). REALITY currently supports X25519 only.
+
 A lightweight Rust proxy and routing engine for embedded Linux, containers and desktop clients. A single-threaded Tokio runtime, bounded connections and lazy GeoSite decoding keep memory use predictable. The engine uses no garbage collector.
 
 On AArch64 Linux musl, v0.4.0 measures 3.391 MiB by default and 3.598 MiB with all features. XZ preset 6 reduces those files to 1.801 and 1.890 MiB respectively. In the earlier v0.3.0 memory test, WSL2 Linux musl with native TUN and kernel WireGuard measured 4.625 MiB RSS under 32 established light-load TCP flows (not a router benchmark or peak limit). See [measurements and limits](docs/benchmarks.md).

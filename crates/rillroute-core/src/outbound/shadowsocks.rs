@@ -252,9 +252,13 @@ impl Outbound for ShadowsocksOutbound {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let mut var_hdr = Vec::with_capacity(addr_bytes.len() + 2);
+                // No early payload is available at dial time. SS-2022 requires nonempty padding here.
+                let mut padding = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut padding);
+                let mut var_hdr = Vec::with_capacity(addr_bytes.len() + 2 + padding.len());
                 var_hdr.extend_from_slice(&addr_bytes);
-                var_hdr.extend_from_slice(&0u16.to_be_bytes()); // padding len = 0
+                var_hdr.extend_from_slice(&(padding.len() as u16).to_be_bytes());
+                var_hdr.extend_from_slice(&padding);
                 let mut fixed = [0u8; 11];
                 fixed[0] = 0; // client stream
                 fixed[1..9].copy_from_slice(&ts.to_be_bytes());

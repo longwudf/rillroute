@@ -350,41 +350,28 @@ fn build_hy2_h3_auth_frame(password: &str, rx_bps: u64) -> Vec<u8> {
 
 /// RFC 7541 Appendix B Huffman codes for ASCII digits `'0'..='9'` (all 5 or 6 bits).
 /// Used to verify `:status: 233` even when the HTTP/3 server Huffman-encodes header values
-/// (e.g. Go `quic-go` encodes `"233"` as `[0x10, 0xc7]`).
+/// (e.g. Go `quic-go` encodes `"233"` as `[0x13, 0x2c, 0xff]`).
 fn huffman_decode_digits(bytes: &[u8]) -> Option<String> {
-    // Digit codes from RFC 7541 Appendix B:
-    // '0' = 00000 (5), '1' = 00001 (5), '2' = 00010 (5), '3' = 00011 (5),
-    // '4' = 00100 (5), '5' = 00101 (5), '6' = 00110 (5), '7' = 00111 (5),
-    // '8' = 01000 (5), '9' = 01001 (5)
+    // ASCII 0..2 have 5-bit codes 0..2. ASCII 3..9 have 6-bit codes 25..31.
     let mut out = String::new();
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
-    for &b in bytes {
-        acc = (acc << 8) | (b as u32);
-        bits += 8;
-        while bits >= 5 {
-            let code = ((acc >> (bits - 5)) & 0x1f) as u8;
-            if code <= 9 {
-                out.push((b'0' + code) as char);
-                bits -= 5;
-                acc &= (1u32 << bits) - 1;
-            } else {
-                // Remaining bits must be all-1 EOS padding (< 8 bits)
-                let mask = (1u32 << bits) - 1;
-                if bits <= 7 && (acc & mask) == mask {
-                    return Some(out);
-                }
-                return None;
-            }
+    let mut code = 0u8;
+    let mut bits = 0;
+    for byte in bytes {
+        for n in (0..8).rev() {
+            code = (code << 1) | ((byte >> n) & 1);
+            bits += 1;
+            let digit = match (bits, code) {
+                (5, 0..=2) => code,
+                (6, 25..=31) => code - 22,
+                (6.., _) if bits > 7 || code != (1 << bits) - 1 => return None,
+                _ => continue,
+            };
+            out.push((b'0' + digit) as char);
+            bits = 0;
+            code = 0;
         }
     }
-    if bits > 0 {
-        let mask = (1u32 << bits) - 1;
-        if (acc & mask) != mask {
-            return None;
-        }
-    }
-    Some(out)
+    (code == (1 << bits) - 1).then_some(out)
 }
 
 fn read_qpack_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
@@ -916,9 +903,9 @@ mod tests {
         let plain = [0x00, 0x00, 0x5f, 0x0a, 0x03, b'2', b'3', b'3'];
         assert_eq!(parse_h3_status_code(&plain), Some(233));
 
-        // Literal with static name ref 25 (":status"), Huffman-encoded "233" = [0x10, 0xc7]:
-        // 0101_1111 + 0x0a + (0x80 | 2 = 0x82) + [0x10, 0xc7]
-        let huff = [0x00, 0x00, 0x5f, 0x0a, 0x82, 0x10, 0xc7];
+        // Literal with static name ref 25 (":status"), Huffman-encoded "233" = [0x13, 0x2c, 0xff]:
+        // 0101_1111 + 0x0a + (0x80 | 3 = 0x83) + [0x13, 0x2c, 0xff]
+        let huff = [0x00, 0x00, 0x5f, 0x0a, 0x83, 0x13, 0x2c, 0xff];
         assert_eq!(parse_h3_status_code(&huff), Some(233));
 
         // Static indexed 404 (index 27 -> 0xc0 | 27 = 0xdb)

@@ -18,6 +18,12 @@ RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端�
 
 [下载多平台构建](https://github.com/longwudf/rillroute/releases) · [下游迁移与回滚指南](docs/migration.md)
 
+## v0.5.0 运维与部署
+
+HTTPS 规则集支持异步刷新、失败退避和 CLI 离线缓存。支持 systemd、OpenWrt procd 与非 root 容器。发布页提供三种架构的 ipk 和 APK v3 包。
+
+[部署与卸载](docs/deployment.md) · [真实对端验证及版本边界](docs/interop.md) · [配置说明](docs/configuration.md)
+
 ## 快速开始
 
 在工作区根目录使用 Rust 1.96.0 和 Cargo。Windows 可用 GNU 工具链配 MinGW-w64 或 MSVC 配 Visual Studio C++ 链接工具。

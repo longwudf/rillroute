@@ -40,6 +40,7 @@ fn load(path: &Path) -> Result<Config, String> {
 fn load(_: &Path) -> Result<Config, String> {
     Err("需要 yaml feature".into())
 }
+mod cache;
 fn main() {
     if let Err(e) = run() {
         eprintln!("RillRoute: {e}");
@@ -68,8 +69,11 @@ fn run() -> Result<(), String> {
         }
     }
     let path = file.unwrap_or_else(|| dir.join("config.yaml"));
-    let cfg = load(&path)?;
-    let mut builder = Engine::builder(cfg).resources(&Resources);
+    let cache = std::sync::Arc::new(cache::Cache(dir.join("providers")));
+    let cfg = cache.load(&path)?;
+    let mut builder = Engine::builder(cfg)
+        .resources(&Resources)
+        .provider_cache(cache.clone());
     let pem = dir.join("ca-certificates.crt");
     if pem.exists() {
         builder = builder.ca_pem(&std::fs::read(pem).map_err(|e| e.to_string())?)?
@@ -83,9 +87,13 @@ fn run() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(serve(engine, path))
+        .block_on(serve(engine, path, cache))
 }
-async fn serve(engine: Engine, path: PathBuf) -> Result<(), String> {
+async fn serve(
+    engine: Engine,
+    path: PathBuf,
+    cache: std::sync::Arc<cache::Cache>,
+) -> Result<(), String> {
     #[cfg(unix)]
     use tokio::signal::unix::{signal, SignalKind};
     #[cfg(unix)]
@@ -109,12 +117,12 @@ async fn serve(engine: Engine, path: PathBuf) -> Result<(), String> {
                 #[cfg(unix)] hup.recv().await;
                 #[cfg(not(unix))] std::future::pending::<()>().await;
             } => {
-                if let Err(e) = reload(&handle, &path, &mut admin).await {
+                if let Err(e) = reload(&handle, &path, &mut admin,&cache).await {
                     eprintln!("重载失败 {e}");
                 }
             },
             Some(reply) = rx.recv() => {
-                let _ = reply.send(reload(&handle, &path, &mut admin).await);
+                let _ = reply.send(reload(&handle, &path, &mut admin,&cache).await);
             },
             result = admin.next(&handle, &tx, &slots) => result?,
         }
@@ -182,8 +190,17 @@ impl Admin {
         std::future::pending().await
     }
 }
-async fn reload(handle: &EngineHandle, path: &Path, admin: &mut Admin) -> Result<(), String> {
-    let cfg = load(path)?;
+async fn reload(
+    handle: &EngineHandle,
+    path: &Path,
+    admin: &mut Admin,
+    cache: &std::sync::Arc<cache::Cache>,
+) -> Result<(), String> {
+    let cache = cache.clone();
+    let path = path.to_owned();
+    let cfg = tokio::task::spawn_blocking(move || cache.load(&path))
+        .await
+        .map_err(|e| e.to_string())??;
     let next = if cfg.controller != handle.config().controller {
         Some(Admin::bind(cfg.controller).await?)
     } else {

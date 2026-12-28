@@ -35,3 +35,12 @@ impl ResourceProvider for NoHost {
         None
     }
 }
+
+/// Called on a blocking worker after a successful, committed provider update.
+pub trait ProviderCache: Send + Sync {
+    fn store(
+        &self,
+        provider: &crate::config::RuleProviderConfig,
+        text: &str,
+    ) -> std::io::Result<()>;
+}
