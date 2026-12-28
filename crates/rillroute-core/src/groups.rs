@@ -161,6 +161,10 @@ impl ProxyManager {
                 };
                 let mut named = node.clone();
                 named.name = key.clone();
+                #[cfg(feature = "wireguard")]
+                if let Some(w) = named.wireguard.as_mut() {
+                    w.budget = cfg.budget.clone()
+                }
                 outbounds.insert(key, build_outbound(named, ctx)?);
             }
         }
@@ -199,6 +203,10 @@ impl ProxyManager {
                 };
                 let mut named = node.clone();
                 named.name = key.clone();
+                #[cfg(feature = "wireguard")]
+                if let Some(w) = named.wireguard.as_mut() {
+                    w.budget = cfg.budget.clone()
+                }
                 outbounds.insert(key, build_outbound(named, ctx)?);
             }
 

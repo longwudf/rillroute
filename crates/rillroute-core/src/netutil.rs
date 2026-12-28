@@ -301,6 +301,22 @@ pub async fn dns_query_simple(
     host: &str,
     qtype: u16,
 ) -> io::Result<Vec<IpAddr>> {
+    let (txid, pkt) = dns_request(host, qtype)?;
+    let bind_addr: SocketAddr = if server.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+    sock.send_to(&pkt, server).await?;
+    let mut resp = [0u8; 1500];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut resp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
+    let buf = &resp[..n];
+    dns_response(txid, buf)
+}
+pub(crate) fn dns_request(host: &str, qtype: u16) -> io::Result<(u16, Vec<u8>)> {
     let mut pkt = Vec::with_capacity(64);
     let txid: u16 = rand::random();
     pkt.extend_from_slice(&txid.to_be_bytes());
@@ -317,18 +333,9 @@ pub async fn dns_query_simple(
     pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
 
-    let bind_addr: SocketAddr = if server.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
-    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
-    sock.send_to(&pkt, server).await?;
-    let mut resp = [0u8; 1500];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut resp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
-    let buf = &resp[..n];
+    Ok((txid, pkt))
+}
+pub(crate) fn dns_response(txid: u16, buf: &[u8]) -> io::Result<Vec<IpAddr>> {
     if buf.len() < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dns header"));
     }

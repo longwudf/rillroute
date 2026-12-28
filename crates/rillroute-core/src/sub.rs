@@ -617,6 +617,7 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
     let name = val_str(v, "name")?.trim().to_string();
     let kind_raw = val_str(v, "type")?.to_ascii_lowercase();
     let kind = match kind_raw.as_str() {
+        "wireguard" => "wireguard",
         "ss" | "shadowsocks" => "ss",
         "trojan" => "trojan",
         "vmess" => "vmess",
@@ -636,6 +637,12 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
     }
 
     let mut n = Node {
+        #[cfg(feature = "wireguard")]
+        wireguard: if kind == "wireguard" {
+            Some(serde_yaml_ng::from_value(v.clone()).ok()?)
+        } else {
+            None
+        },
         name,
         kind: kind.clone(),
         server,

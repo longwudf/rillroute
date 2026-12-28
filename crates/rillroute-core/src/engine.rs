@@ -217,6 +217,10 @@ impl EngineBuilder {
         if self.slots == 0 || self.slots > Semaphore::MAX_PERMITS.min(u32::MAX as usize) {
             return Err("连接槽位无效".into());
         }
+        #[cfg(any(feature = "wireguard", feature = "tun"))]
+        {
+            self.cfg.budget = crate::netstack::Budget::new(self.slots);
+        }
         let snapshot = prepare(std::mem::take(&mut self.cfg), self.upstream)?;
         Ok(Engine(self, snapshot))
     }
@@ -440,6 +444,12 @@ impl EngineHandle {
         if expected.is_some_and(|p| !Arc::ptr_eq(p, &self.proxies())) {
             return Ok(0);
         }
+        #[cfg(any(feature = "wireguard", feature = "tun"))]
+        let cfg = {
+            let mut c = cfg;
+            c.budget = st.current.read().unwrap().config.budget.clone();
+            c
+        };
         let next = prepare(cfg, self.0.upstream)?;
         let mut pending = Vec::new();
         for &k in &next.config.listeners {
@@ -485,6 +495,24 @@ impl EngineHandle {
                 break;
             }
         }
+        // Reuse an authenticated tunnel only if its entire dialer chain is unchanged.
+        #[cfg(feature = "wireguard")]
+        let next = {
+            let mut next = next;
+            if let Some(pm) = Arc::get_mut(&mut next.proxies) {
+                for (key, ob) in &mut pm.outbounds {
+                    if ob.kind() == "wireguard"
+                        && before.contains_key(key.as_str())
+                        && !changed.contains(key)
+                    {
+                        if let Some(prev) = old.proxies.outbounds.get(key) {
+                            *ob = prev.clone();
+                        }
+                    }
+                }
+            }
+            next
+        };
         next.proxies.inherit_runtime(&old.proxies);
         for (n, v) in old.proxies.get_latencies() {
             if !changed.contains(&n) && next.proxies.outbounds.contains_key(&n) {

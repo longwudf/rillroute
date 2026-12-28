@@ -93,6 +93,9 @@ impl AppConfig {
                     "proxies[{i}] flow 和 client-fingerprint 必须是字符串"
                 ));
             }
+            if n.kind == "wireguard" && !cfg!(feature = "wireguard") {
+                return Err("FeatureDisabled: wireguard".into());
+            }
             crate::outbound::vless::validate(n).map_err(|e| format!("proxies[{i}] {e}"))?;
             if item.get("fingerprint").is_some() && n.fingerprint.is_none() {
                 return Err(format!("proxies[{i}] 证书指纹无效"));

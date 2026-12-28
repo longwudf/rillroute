@@ -107,3 +107,38 @@ fn vless_feature_gates_and_parameters() {
         Engine::builder(cfg).build().unwrap();
     }
 }
+
+#[test]
+fn wireguard_yaml() {
+    let y = r#"mixed-port: 7890
+proxies:
+ - name: wg
+   type: wireguard
+   server: vpn.example.org
+   port: 51820
+   ip: 10.50.1.2
+   ipv6: fd88::2
+   private-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+   public-key: pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk=
+   reserved: [9,8,7]
+   mtu: 1420
+   remote-dns-resolve: true
+   dns: [10.50.1.1]
+   udp: true
+rules: ['MATCH,wg']
+"#;
+    let build = |text: &str| Config::from_yaml(text).and_then(|c| Engine::builder(c).build());
+    if cfg!(feature = "wireguard") {
+        build(y).unwrap();
+        for bad in [
+            y.replace("1420", "42"),
+            y.replace("[9,8,7]", "[9,8,256]"),
+            y.replace("[10.50.1.1]", "[]"),
+            y.replace("AgICAg", "bad"),
+        ] {
+            assert!(build(&bad).is_err())
+        }
+    } else {
+        assert!(build(y).err().unwrap().contains("FeatureDisabled"))
+    }
+}

@@ -7,6 +7,8 @@ pub mod groups;
 pub mod health;
 pub mod host;
 pub mod inbound;
+#[cfg(any(feature = "wireguard", feature = "tun"))]
+mod netstack;
 pub mod netutil;
 pub mod outbound;
 #[cfg(feature = "quic")]

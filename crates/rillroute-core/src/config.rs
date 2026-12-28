@@ -47,6 +47,9 @@ pub enum RulePreset {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Node {
+    #[cfg(feature = "wireguard")]
+    #[serde(skip)]
+    pub wireguard: Option<crate::outbound::wireguard::Options>,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -526,6 +529,9 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[cfg(any(feature = "wireguard", feature = "tun"))]
+    #[serde(skip)]
+    pub(crate) budget: crate::netstack::Budget,
     #[serde(default)]
     pub udp: bool,
     #[serde(default)]
@@ -595,6 +601,8 @@ fn default_global_group() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            #[cfg(any(feature = "wireguard", feature = "tun"))]
+            budget: Default::default(),
             udp: false,
             udp_timeout: 60,
             udp_max_sessions: None,

@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Ultra-light, zero-GC Rust proxy and routing engine"
 
 [features]
+wireguard = ["udp","dep:smoltcp"]
+tun = ["udp","dep:smoltcp","dep:libc"]
 reality = []
 vision = []
 tproxy = ["udp","dep:libc","dep:socket2"]
@@ -20,6 +22,7 @@ quic = ["dep:quinn","dep:quinn-proto"]
 embedded-geosite = []
 
 [dependencies]
+smoltcp = {version="0.12",optional=true,default-features=false,features=["alloc","async","medium-ip","proto-ipv4","proto-ipv6","socket-tcp","socket-udp"]}
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std", "tls12"] }

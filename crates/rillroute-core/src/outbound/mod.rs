@@ -6,6 +6,8 @@ pub mod socks_http;
 pub mod trojan;
 pub mod vless;
 pub mod vmess;
+#[cfg(feature = "wireguard")]
+pub mod wireguard;
 
 use crate::config::Node;
 use crate::netutil::{dial_tcp_resolved, TargetAddr};
@@ -73,6 +75,10 @@ pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>,
         "ss" => Ok(Arc::new(shadowsocks::ShadowsocksOutbound::new(node, ctx)?)),
         "trojan" => Ok(Arc::new(trojan::TrojanOutbound::new(node, ctx))),
         "vmess" => Ok(Arc::new(vmess::VmessOutbound::new(node, ctx)?)),
+        #[cfg(feature = "wireguard")]
+        "wireguard" => Ok(Arc::new(wireguard::WireGuard::new(node, ctx)?)),
+        #[cfg(not(feature = "wireguard"))]
+        "wireguard" => Err("FeatureDisabled: wireguard".into()),
         "vless" => Ok(Arc::new(vless::VlessOutbound::new(node, ctx)?)),
         "anytls" => Ok(Arc::new(anytls::AnyTlsOutbound::new(node, ctx))),
         #[cfg(feature = "quic")]
