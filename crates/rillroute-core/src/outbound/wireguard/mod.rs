@@ -448,12 +448,24 @@ mod tests {
     async fn silent_peer() {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let path = udp::socket(s.local_addr().unwrap()).await.unwrap();
-        assert!(timeout(
-            Duration::from_millis(150),
-            handshake(&client().identity, &path)
-        )
+        let wg = client();
+        let mut link = None;
+        let mut buf = [0; 148];
+        let wait = async {
+            let first = s.recv(&mut buf).await.unwrap();
+            assert_eq!(first, 148);
+            let before = buf;
+            let second = s.recv(&mut buf).await.unwrap();
+            assert_eq!(second, 148);
+            assert_ne!(before[8..40], buf[8..40]);
+        };
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::join!(wg.launch(Box::new(path), &mut link), wait)
+        })
         .await
-        .is_err());
+        .unwrap();
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(link.is_none());
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -464,13 +476,15 @@ mod tests {
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
         };
-        struct Observed(UdpSocket, Arc<AtomicUsize>);
+        struct Observed(UdpSocket, Arc<AtomicUsize>, Arc<AtomicUsize>);
         impl UdpSession for Observed {
             fn send<'a>(&'a self, b: &'a [u8]) -> udp::Io<'a, ()> {
                 Box::pin(async move {
                     self.0.send(b).await?;
                     if b[0] == 4 && b[8..16] == [0; 8] {
                         self.1.fetch_add(1, Ordering::Relaxed);
+                    } else if b[0] == 4 && b.len() == 32 {
+                        self.2.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(())
                 })
@@ -481,14 +495,19 @@ mod tests {
         }
         let keys = Arc::new(AtomicUsize::new(0));
         timeout(Duration::from_secs(145), async {
-            let wg = client();
+            let mut wg = client();
+            wg.opts.persistent_keepalive = 25;
+            let keepalives = Arc::new(AtomicUsize::new(0));
             let path = udp::socket("127.0.0.1:51901".parse().unwrap())
                 .await
                 .unwrap();
             let mut g = wg.link.lock().await;
-            wg.launch(Box::new(Observed(path, keys.clone())), &mut g)
-                .await
-                .unwrap();
+            wg.launch(
+                Box::new(Observed(path, keys.clone(), keepalives.clone())),
+                &mut g,
+            )
+            .await
+            .unwrap();
             drop(g);
             for ip in ["10.50.1.1", "fd88::1"] {
                 let bind = SocketAddr::new(ip.parse().unwrap(), 0);
@@ -522,6 +541,7 @@ mod tests {
                     while keys.load(Ordering::Relaxed) < 2 {
                         tokio::time::sleep(Duration::from_secs(1)).await
                     }
+                    assert!(keepalives.load(Ordering::Relaxed) > 0);
                     c.write_all(b"again").await.unwrap();
                     s.read_exact(&mut b).await.unwrap();
                     assert_eq!(&b, b"again");
