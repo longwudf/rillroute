@@ -172,6 +172,12 @@ async fn control(r: &mut ReadHalf<'_>) -> io::Result<(u8, Vec<u8>)> {
             *b ^= mask[i % 4]
         }
         if op == 0x88
+            && data.len() >= 2
+            && !matches!(u16::from_be_bytes([data[0],data[1]]),1000..=1003|1007..=1014|3000..=4999)
+        {
+            return Ok((0, vec![]));
+        }
+        if op == 0x88
             && !data.is_empty()
             && (data.len() < 2 || std::str::from_utf8(&data[2..]).is_err())
         {

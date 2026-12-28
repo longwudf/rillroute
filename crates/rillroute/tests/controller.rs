@@ -110,7 +110,7 @@ fn live_websockets() {
     let addr = free();
     let mixed = free();
     let path = std::env::temp_dir().join(format!("rr-ws-{}.yaml", std::process::id()));
-    fs::write(&path,format!("mixed-port: {}\nudp: true\nexternal-controller: {addr}\nsecret: test\nrules: ['DST-PORT,1,REJECT','MATCH,DIRECT']\n",mixed.port())).unwrap();
+    fs::write(&path,format!("mixed-port: {}\nudp: true\nexternal-controller: {addr}\nsecret: test\nhosts: {{echo.example: 127.0.0.1}}\nrules: ['DST-PORT,1,REJECT','MATCH,DIRECT']\n",mixed.port())).unwrap();
     let _server = Server(
         Command::new(env!("CARGO_BIN_EXE_rillroute"))
             .arg("-f")
@@ -192,38 +192,55 @@ fn live_websockets() {
     let (n, src) = echo.recv_from(&mut buf).unwrap();
     echo.send_to(&buf[..n], src).unwrap();
     client.recv_from(&mut buf).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut tcp = TcpStream::connect(mixed).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut req = vec![5, 1, 0, 5, 1, 0, 3, 12];
+    req.extend(b"echo.example");
+    req.extend(listener.local_addr().unwrap().port().to_be_bytes());
+    tcp.write_all(&req).unwrap();
+    tcp.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack[..4], &[5, 0, 5, 0]);
+    let _peer = listener.accept().unwrap();
     let mut con = open("/connections?interval=100&token=test", "", 101);
     let check = |snapshot: Value| {
-        let f = &snapshot["connections"][0];
-        let m = &f["metadata"];
-        for k in [
-            "id",
-            "upload",
-            "download",
-            "start",
-            "chains",
-            "rule",
-            "rulePayload",
+        let rows = snapshot["connections"].as_array().unwrap();
+        for (net, port) in [
+            ("tcp", listener.local_addr().unwrap().port()),
+            ("udp", echo.local_addr().unwrap().port()),
         ] {
-            assert!(!f[k].is_null(), "{k} {f}")
+            let f = rows
+                .iter()
+                .find(|f| f["metadata"]["network"] == net)
+                .unwrap();
+            let m = &f["metadata"];
+            for k in [
+                "id",
+                "upload",
+                "download",
+                "start",
+                "chains",
+                "rule",
+                "rulePayload",
+            ] {
+                assert!(!f[k].is_null(), "{k} {f}")
+            }
+            for k in [
+                "type",
+                "sourceIP",
+                "sourcePort",
+                "destinationIP",
+                "destinationPort",
+                "host",
+            ] {
+                assert!(m[k].is_string(), "{k} {f}")
+            }
+            assert_eq!(m["network"], net);
+            assert_eq!(m["destinationPort"], port.to_string());
+            assert_eq!(f["start"].as_str().unwrap().len(), 20);
+            assert!(f["start"].as_str().unwrap().ends_with('Z'));
         }
-        for k in [
-            "type",
-            "sourceIP",
-            "sourcePort",
-            "destinationIP",
-            "destinationPort",
-            "host",
-        ] {
-            assert!(m[k].is_string(), "{k} {f}")
-        }
-        assert_eq!(m["network"], "udp");
-        assert_eq!(
-            m["destinationPort"],
-            echo.local_addr().unwrap().port().to_string()
-        );
-        assert_eq!(f["start"].as_str().unwrap().len(), 20);
-        assert!(f["start"].as_str().unwrap().ends_with('Z'));
     };
     check(json(&mut con));
     check(json(&mut con));

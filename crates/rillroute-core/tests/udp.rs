@@ -109,6 +109,14 @@ async fn selective_udp() {
     count(&h, 1).await;
     roundtrip(&s, second, b"still here").await;
     assert_eq!(ids(), [before[0]]);
+    h.select_proxy("G", "DIRECT").unwrap();
+    roundtrip(&s, first, b"restored").await;
+    let mut cfg = h.config();
+    cfg.rules.custom_rules[0].target = "REJECT".into();
+    assert_eq!(h.reload(cfg).await.unwrap(), 1);
+    count(&h, 1).await;
+    roundtrip(&s, second, b"after reload").await;
+    assert_eq!(ids(), [before[0]]);
     h.shutdown().await;
 }
 #[cfg(feature = "dns")]
@@ -186,4 +194,38 @@ async fn mapped(transparent: bool) {
         .iter()
         .any(|f| f.host == "echo.example.org" && f.destination_ip == fake.ip().to_string()));
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn flood_is_bounded() {
+    let (h, addr) = setup("udp-max-sessions: 4").await;
+    let (ctrl, s) = associate(addr).await;
+    let one = echo().await;
+    let two = echo().await;
+    roundtrip(&s, one, b"one").await;
+    roundtrip(&s, two, b"two").await;
+    // One source is allowed half of the global quota.
+    for port in 10000..10500 {
+        let mut req = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        req.extend((port as u16).to_be_bytes());
+        req.push(1);
+        s.send(&req).await.unwrap();
+        assert!(h.udp_sessions() <= 2);
+    }
+    timeout(Duration::from_secs(2), async {
+        while h
+            .telemetry()
+            .refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    count(&h, 2).await;
+    drop(ctrl);
+    count(&h, 0).await;
+    h.shutdown().await
 }

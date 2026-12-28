@@ -476,6 +476,20 @@ pub struct FlowRoute {
 }
 
 impl FlowRoute {
+    // Resolve static hosts after policy evaluation. Preserve the inbound address
+    // for Fake-IP replies and telemetry even when the outbound uses another IP.
+    pub(crate) fn dial_target(&mut self, kind: &str, cfg: &crate::Config) -> TargetAddr {
+        if kind == "direct" {
+            if let TargetAddr::Domain(host, port) = &self.target {
+                if let Some(ip) = cfg.dns.hosts.get(host).and_then(|v| v.parse().ok()) {
+                    self.destination_ip.get_or_insert(ip);
+                    return TargetAddr::Ip(SocketAddr::new(ip, *port));
+                }
+            }
+        }
+        self.target.clone()
+    }
+
     pub(crate) fn mixed(state: &State, target: TargetAddr, peer: SocketAddr) -> Self {
         let client = peer.ip();
         Self {
@@ -550,7 +564,7 @@ async fn forward_tcp<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let target = route.target.clone();
+    let mut route = route;
     let via = match protocol {
         #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
         Protocol::Redirect(tag) => tag,
@@ -560,11 +574,12 @@ where
     };
     // Resolve and subscribe synchronously on the single-threaded runtime.
     // A change during a slow dial must cancel that dial as well as live relays.
-    let (outbound, id, up, down, mut close) = {
+    let (outbound, target, id, up, down, mut close) = {
         let snap = state.current.read().unwrap();
         let (outbound, chain, rule) =
             route.resolve(&snap.rules, &snap.proxies, &snap.config.mixed, None);
 
+        let target = route.dial_target(outbound.kind(), &snap.config);
         snap.proxies.note_use(&chain);
         let (id, up, down, close) = state.telemetry.register_flow(
             route,
@@ -573,7 +588,7 @@ where
             rule,
             via.to_string(),
         );
-        (outbound, id, up, down, close)
+        (outbound, target, id, up, down, close)
     };
     // Cancellation during a dial or shutdown must also unregister the flow.
     struct FlowGuard<'a>(&'a crate::telemetry::Telemetry, u64);

@@ -334,7 +334,7 @@ impl Association {
             }
             _ => target,
         };
-        let mut route = FlowRoute::mixed(st, target.clone(), client);
+        let mut route = FlowRoute::mixed(st, target, client);
         route.udp = true;
         route.destination_ip = key.original.ip();
         route.transparent = !matches!(path, ReturnPath::Socks(_));
@@ -345,6 +345,7 @@ impl Association {
         };
         let (out, chain, rule) =
             route.resolve(&snap.rules, &snap.proxies, &snap.config.mixed, None);
+        let dial = route.dial_target(out.kind(), &snap.config);
         snap.proxies.note_use(&chain);
         let (id, up, down, mut cancel) =
             st.telemetry
@@ -369,55 +370,55 @@ impl Association {
             let st = &guard.state;
             let t = &st.telemetry;
             let run = async {
-                let mut dial = target.clone();
-                if out.kind() == "direct" {
-                    if let TargetAddr::Domain(host, p) = &target {
-                        if let Some(ip) = st
-                            .current
-                            .read()
-                            .unwrap()
-                            .config
-                            .dns
-                            .hosts
-                            .get(host)
-                            .and_then(|s| s.parse().ok())
-                        {
-                            dial = TargetAddr::Ip(SocketAddr::new(ip, *p))
-                        }
-                    }
-                }
                 let session = timeout(Duration::from_secs(10), out.dial_udp(&dial)).await??;
                 t.mark_connected(id);
                 let mut next = session.recv();
+                enum Transfer {
+                    Reply(Vec<u8>),
+                    Request(Option<Packet>),
+                }
                 let mut first = Some(packet);
                 loop {
-                    let event = if first.is_some() {
-                        Some(first.take())
+                    let packet = if let Some(p) = first.take() {
+                        p
                     } else {
-                        tokio::select! {
-                        data=&mut next=>{
-                        let buf=data?;
-                        path.reply(&guard.key,&buf).await?;
-                        down.fetch_add(buf.len() as u64,Ordering::Relaxed);
-                        t.down_total.fetch_add(buf.len() as u64,Ordering::Relaxed);
-                        next=session.recv();None
-                        }
-                        p=rx.recv()=>Some(p),
-                        _=tokio::time::sleep(ttl)=>{t.idle_closed.fetch_add(1,Ordering::Relaxed);break}
+                        let response = tokio::select! {
+                            data=&mut next=>Transfer::Reply(data?),
+                            p=rx.recv()=>Transfer::Request(p),
+                            _=tokio::time::sleep(ttl)=>{
+                                t.idle_closed.fetch_add(1,Ordering::Relaxed);
+                                break
+                            }
+                        };
+                        match response {
+                            Transfer::Reply(buf) => {
+                                path.reply(&guard.key, &buf).await?;
+                                down.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                                t.down_total.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                                next = session.recv();
+                                continue;
+                            }
+                            Transfer::Request(Some(p)) => p,
+                            Transfer::Request(None) => break,
                         }
                     };
-                    if let Some(p) = event {
-                        let Some(p) = p else { break };
-                        timeout(Duration::from_secs(10), session.send(&p.data)).await??;
-                        up.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                        t.up_total.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                    }
+                    timeout(Duration::from_secs(10), session.send(&packet.data)).await??;
+                    up.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
+                    t.up_total
+                        .fetch_add(packet.data.len() as u64, Ordering::Relaxed);
                 }
                 Ok::<(), io::Error>(())
             };
-            tokio::select! {biased; _=&mut stopped=>{}, _=&mut cancel=>{},res=run=>if let Err(e)=res{
-            t.failed.fetch_add(1,Ordering::Relaxed);t.log("错误","UDP",&format!("{}: {e}",out.name()));
-            }}
+            let result = tokio::select! {
+                biased;
+                _=&mut stopped=>Ok(()),
+                _=&mut cancel=>Ok(()),
+                result=run=>result
+            };
+            if let Err(e) = result {
+                t.failed.fetch_add(1, Ordering::Relaxed);
+                t.log("错误", "UDP", &format!("{}: {e}", out.name()));
+            }
             drop(guard);
             drop(slot);
         });

@@ -361,6 +361,13 @@ pub(crate) fn validate(cfg: &AppConfig) -> Result<()> {
     let mut names = HashSet::from(["DIRECT", "REJECT", "REJECT-DROP"]);
     let nodes = cfg.all_nodes();
     for n in &nodes {
+        if n.kind == "tuic"
+            && n.udp_relay_mode
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "native" | "quic"))
+        {
+            return Err("TUIC udp-relay-mode 仅支持 native 或 quic".into());
+        }
         let mut relay = n.dialer_proxy.as_deref();
         let mut seen = HashSet::new();
         while let Some(name) = relay {

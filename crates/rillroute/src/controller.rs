@@ -309,10 +309,28 @@ fn timestamp(t: u64) -> String {
 }
 pub(crate) fn connections(h: &EngineHandle) -> Value {
     let t = h.telemetry();
-    let rows=t.snapshot_flows().into_iter().map(|f|{
- let desc=f.rule.split(" → ").next().unwrap_or("");
- let (rule,payload)=desc.split_once(',').unwrap_or((desc,""));
- json!({"id":f.id.to_string(),"metadata":{"network":f.network,"type":f.via,"sourceIP":f.client,"sourcePort":f.source_port.to_string(),"destinationIP":f.destination_ip,"destinationPort":f.port.to_string(),"host":f.host},"upload":f.up,"download":f.down,"start":timestamp(f.start),"chains":f.chains,"rule":rule,"rulePayload":payload})
- }).collect::<Vec<_>>();
-    json!({"uploadTotal":t.up_total.load(Ordering::Relaxed),"downloadTotal":t.down_total.load(Ordering::Relaxed),"connections":rows})
+    let rows = t
+        .snapshot_flows()
+        .into_iter()
+        .map(|f| {
+            let desc = f.rule.split(" → ").next().unwrap_or("");
+            let (rule, payload) = desc.split_once(',').unwrap_or((desc, ""));
+            json!({
+                "id": f.id.to_string(),
+                "metadata": {
+                    "network": f.network, "type": f.via,
+                    "sourceIP": f.client, "sourcePort": f.source_port.to_string(),
+                    "destinationIP": f.destination_ip, "destinationPort": f.port.to_string(),
+                    "host": f.host
+                },
+                "upload": f.up, "download": f.down, "start": timestamp(f.start),
+                "chains": f.chains, "rule": rule, "rulePayload": payload
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "uploadTotal":t.up_total.load(Ordering::Relaxed),
+        "downloadTotal":t.down_total.load(Ordering::Relaxed),
+        "connections":rows
+    })
 }
