@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "rillroute"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "percent-encoding",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "rillroute-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1391,6 +1391,14 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "router-embed"
+version = "0.3.0"
+dependencies = [
+ "rillroute-core",
+ "tokio",
 ]
 
 [[package]]

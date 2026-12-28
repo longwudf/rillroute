@@ -1,0 +1,10 @@
+[package]
+name = "router-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rillroute-core = { path = "../../crates/rillroute-core", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util", "sync"] }

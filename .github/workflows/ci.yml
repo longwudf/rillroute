@@ -30,9 +30,10 @@ jobs:
           RILLROUTE_LONG_WS: "1"
         run: |
           set -euo pipefail
-          for mode in full minimal yaml,dns yaml,udp yaml,reality yaml,vision yaml,udp,reality,vision; do
+          for mode in default full minimal reality vision wireguard tun wireguard,tun yaml,dns yaml,udp yaml,reality yaml,vision yaml,wireguard yaml,tun,dns yaml,udp,reality,vision; do
             args=(--no-default-features)
             case "$mode" in
+              default) args=() ;;
               full) args=(--all-features) ;;
               minimal) ;;
               *) args+=(--features "$mode") ;;
@@ -50,8 +51,28 @@ jobs:
             test -x "$test_bin"
             sudo unshare -n sh -ec 'ip link set lo up
               ip route add local 198.18.0.0/16 dev lo
-              timeout 45 "$1" --ignored --skip quic_echo' sh "$test_bin"
+              timeout 45 "$1" --ignored --skip quic_echo --skip kernel_peer' sh "$test_bin"
           done
+      - name: Kernel WireGuard interoperability in isolated namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y wireguard-tools
+          bin=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .target.name=="rillroute_core" and .executable!=null) | .executable' /tmp/rillroute-tests.json)
+          for case in outbound::wireguard::tests::kernel_peer tun::tests::kernel_peer_tun; do
+            sudo unshare -n bash -ec '
+              ip link set lo up
+              ip addr add 192.31.196.1/32 dev lo
+              ip link add wg0 type wireguard
+              ip addr add 10.50.1.1/24 dev wg0
+              ip -6 addr add fd88::1/64 dev wg0 nodad
+              ip link set wg0 up
+              pub=$(echo AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= | wg pubkey)
+              wg set wg0 listen-port 51901 private-key <(echo AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=) peer "$pub" preshared-key <(echo AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=) allowed-ips 10.50.1.2/32,fd88::2/128
+              timeout 160 "$1" --ignored --exact "$2"
+            ' bash "$bin" "$case"
+          done
+      - run: cargo run --locked -p router-embed
       - run: cargo run --locked -p rillroute -- -t -f configs/minimal.yaml
       - if: runner.os == 'Linux'
         run: cargo package --locked -p rillroute-core --all-features
@@ -79,24 +100,38 @@ jobs:
           cargo check --locked --workspace --all-targets --target "$TARGET"
           cargo clippy --workspace --locked --all-features --all-targets --target "$TARGET" -- -D warnings
           cargo clippy --locked -p rillroute-core --features redirect --target "$TARGET" -- -D warnings
-          cargo build --locked --workspace --release --all-features --target "$TARGET"
+          cargo build --locked --release -p rillroute --target "$TARGET"
+          cp "target/$TARGET/release/rillroute" "target/$TARGET/release/rillroute-default"
+          cargo build --locked -p rillroute --release --all-features --target "$TARGET"
       - name: Check dependencies and static ELF
         run: |
           set -eo pipefail
-          cargo tree --locked --workspace --all-features --target "$TARGET" --prefix none -e normal,build > deps.txt
-          if grep -E '^(openssl(-sys)?|ring|aws-lc(-sys|-rs)?|native-tls|libz-sys|zstd-sys) v' deps.txt; then exit 1; fi
-          bin=target/$TARGET/release/rillroute
-          readelf -lW "$bin" > phdr.txt
-          readelf -dW "$bin" > dynamic.txt
-          if grep -E 'INTERP|NEEDED' phdr.txt dynamic.txt; then exit 1; fi
-          xz -T1 -6 -k "$bin"
-          raw=$(stat -c%s "$bin")
-          packed=$(stat -c%s "$bin.xz")
-          echo "$TARGET ELF $raw bytes, XZ $packed bytes" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$TARGET" = aarch64-unknown-linux-musl ]; then
-            test "$raw" -le 3984588
-            test "$packed" -le 2097152
-          fi
+          for tier in default full; do
+            args=()
+            bin=target/$TARGET/release/rillroute-default
+            max_raw=3670016
+            max_xz=1992294
+            if [ "$tier" = full ]; then
+              args=(--all-features)
+              bin=target/$TARGET/release/rillroute
+              max_raw=5242880
+              max_xz=2726297
+            fi
+            cargo tree --locked -p rillroute "${args[@]}" --target "$TARGET" --prefix none -e normal,build > deps.txt
+            if grep -E '^(openssl(-sys)?|boring(-sys)?|ring|aws-lc(-sys|-rs)?|native-tls|libz-sys|zstd-sys) v' deps.txt; then exit 1; fi
+            if [ "$tier" = default ] && grep -q '^smoltcp ' deps.txt; then exit 1; fi
+            readelf -lW "$bin" > phdr.txt
+            readelf -dW "$bin" > dynamic.txt
+            if grep -E 'INTERP|NEEDED' phdr.txt dynamic.txt; then exit 1; fi
+            xz -T1 -6 -k "$bin"
+            raw=$(stat -c%s "$bin")
+            packed=$(stat -c%s "$bin.xz")
+            echo "$TARGET $tier ELF $raw bytes, XZ $packed bytes" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$TARGET" = aarch64-unknown-linux-musl ]; then
+              test "$raw" -le "$max_raw"
+              test "$packed" -le "$max_xz"
+            fi
+          done
       - if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           bin=target/$TARGET/release/rillroute
@@ -112,4 +147,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rillroute-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/rillroute.xz
+          path: target/${{ matrix.target }}/release/rillroute*.xz

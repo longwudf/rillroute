@@ -132,7 +132,27 @@ async fn transparent_fake_source() {
 }
 #[cfg(feature = "dns")]
 async fn mapped(transparent: bool) {
-    let dns = local().await.local_addr().unwrap();
+    // The DNS listener needs the same port on both transports. In particular,
+    // Windows may reserve a TCP range while handing out those ports for UDP.
+    let mut attempts = 0;
+    let dns = loop {
+        attempts += 1;
+        assert!(attempts <= 32, "no free TCP and UDP port");
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        match UdpSocket::bind(addr).await {
+            Ok(_) => break addr,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     let real = echo().await;
     let (h,a)=setup(&format!("dns:\n enable: true\n listen: {dns}\n enhanced-mode: fake-ip\nhosts:\n echo.example.org: 127.0.0.1\nrules:\n - DOMAIN,echo.example.org,DIRECT\n - MATCH,REJECT")).await;
     let (_tcp, s) = associate(a).await;

@@ -15,13 +15,18 @@ fn offline_validation_and_exit_codes() {
     };
     assert!(run("rules: [\"MATCH,DIRECT\"]", true));
     assert!(!run("", false));
+    assert_eq!(run("tun: {enable: true}", true), cfg!(feature = "tun"));
+    assert!(run("tun: {enable: false}", true));
     for invalid in [
         "mode: invalid",
         "rules: [\"MATCH,missing\"]",
         "proxies: [",
         "proxies: [{type: fake}]",
         "proxy-groups: [{name: G, type: select, proxies: [G]}]",
-        "tun: {enable: true}",
+        "tun: {enable: true, stack: unknown}",
+        "tun: {enable: true, mtu: 999999}",
+        "tun: {enable: true, auto-route: true}",
+        "tun: {enable: true, strict-route: true}",
         "socks-port: 65536",
         "rules: [\"BOGUS,xyz,DIRECT\"]",
     ] {
