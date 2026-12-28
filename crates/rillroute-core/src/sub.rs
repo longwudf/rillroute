@@ -715,7 +715,15 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         n.xhttp_host = val_str(xhttp, "host");
     }
     if let Some(ro) = v.get("reality-opts") {
-        n.reality_public_key = val_str(ro, "public-key");
+        if kind != "vless"
+            || !ro.is_mapping()
+            || ro.get("short-id").is_some_and(|s| !s.is_string())
+            || v.get("tls").is_some_and(|x| x.as_bool() != Some(true))
+        {
+            return None;
+        }
+        n.reality_public_key = Some(ro.get("public-key")?.as_str()?.to_owned());
+        n.tls = true;
         n.reality_short_id = val_str(ro, "short-id");
     }
     if let Some(po) = v.get("plugin-opts") {
@@ -1068,7 +1076,15 @@ fn parse_one_link(link: &str) -> Option<Node> {
         ..Default::default()
     };
     match kind {
-        "vless" => n.uuid = Some(user),
+        "vless" => {
+            n.uuid = Some(user);
+            n.flow = q.get("flow").cloned();
+            n.client_fingerprint = q.get("fp").cloned();
+            if q.get("security").is_some_and(|s| s == "reality") {
+                n.reality_public_key = Some(q.get("pbk")?.clone());
+                n.reality_short_id = q.get("sid").cloned();
+            }
+        }
         "tuic" => {
             n.uuid = Some(user);
             n.password = pass;

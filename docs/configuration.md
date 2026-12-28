@@ -67,3 +67,7 @@ external-controller-cors:
 |/memory|inuse 为进程驻留字节数，Linux 读取 RSS，Windows 读取工作集。oslimit 为 Linux cgroup v2 可读的限制。不可用时返回 0|
 |/connections?interval=1000|与 REST 共用连接快照，间隔单位毫秒，限制 100 到 60000|
 |/logs?level=info|文本 JSON 事件，级别支持 debug、info、warning、error、silent|
+
+## VLESS 扩展
+
+`reality-opts`、`flow` 与 `client-fingerprint` 的适用组合、构建方法和受控测试见 [VLESS 客户端](vless.md)。

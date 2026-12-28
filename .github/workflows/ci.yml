@@ -30,7 +30,7 @@ jobs:
           RILLROUTE_LONG_WS: "1"
         run: |
           set -euo pipefail
-          for mode in full minimal yaml,dns yaml,udp; do
+          for mode in full minimal yaml,dns yaml,udp yaml,reality yaml,vision yaml,udp,reality,vision; do
             args=(--no-default-features)
             case "$mode" in
               full) args=(--all-features) ;;

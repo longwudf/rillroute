@@ -1,5 +1,10 @@
 # RillRoute 版本记录
 
+## 开发中
+
+- VLESS 可选 REALITY 与 XTLS-Vision，支持单会话 XUDP 和内层 TLS 1.3 的双向直通。
+- TPROXY 透明回包套接字按会话复用。畸形数据报计入错误统计，后续报文继续转发。
+
 ## v0.2.0
 
 - 增加有界 UDP 会话、SOCKS5 关联和可选 Linux 双栈 TPROXY。Fake-IP 回包保留客户端原始目标。

@@ -9,6 +9,86 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+#[cfg(feature = "vision")]
+mod vision;
+#[cfg(all(feature = "vision", feature = "udp"))]
+mod xudp;
+const FLOW: &str = "xtls-rprx-vision";
+
+pub(crate) fn validate(n: &Node) -> Result<(), String> {
+    let flow = n.flow.as_deref().unwrap_or("");
+    let reality = n.reality_public_key.is_some();
+    if !reality && n.reality_short_id.is_none() && flow.is_empty() {
+        return Ok(());
+    }
+    if n.kind != "vless" {
+        return Err("REALITY 和 Vision 仅支持 VLESS".into());
+    }
+    if !flow.is_empty() && flow != FLOW {
+        return Err("未知 VLESS flow".into());
+    }
+    if reality && !cfg!(feature = "reality") {
+        return Err("FeatureDisabled: reality".into());
+    }
+    if !flow.is_empty() && !cfg!(feature = "vision") {
+        return Err("FeatureDisabled: vision".into());
+    }
+    if !reality && n.reality_short_id.is_some() {
+        return Err("缺少 reality public-key".into());
+    }
+    if !n.tls || !matches!(n.network.as_deref(), None | Some("tcp" | "raw")) {
+        return Err("REALITY/Vision 需要 TCP 和 TLS".into());
+    }
+    if !matches!(
+        rustls::pki_types::ServerName::try_from(n.sni_or_server()),
+        Ok(rustls::pki_types::ServerName::DnsName(_))
+    ) {
+        return Err("请指定有效的 servername 域名".into());
+    }
+    if n.alpn.len() > 16 || n.alpn.iter().any(|s| s.is_empty() || s.len() > 255) {
+        return Err("ALPN 无效".into());
+    }
+    if let Some(fp) = &n.client_fingerprint {
+        if !matches!(
+            &*fp.to_ascii_lowercase(),
+            "chrome" | "edge" | "safari" | "ios" | "firefox" | "random" | "randomized"
+        ) {
+            return Err("不支持的 client-fingerprint".into());
+        }
+    }
+    #[cfg(feature = "reality")]
+    if let Some(key) = &n.reality_public_key {
+        if n.fingerprint.is_some() || n.skip_cert_verify_requested {
+            return Err("REALITY 不允许覆盖证书认证".into());
+        }
+        crate::reality::decode_reality_pubkey(key)?;
+        crate::reality::decode_reality_short_id(n.reality_short_id.as_deref())?;
+    }
+    Ok(())
+}
+
+fn encode_target(hdr: &mut Vec<u8>, target: &TargetAddr) -> io::Result<()> {
+    hdr.extend_from_slice(&target.port().to_be_bytes());
+    match target {
+        TargetAddr::Ip(SocketAddr::V4(a)) => {
+            hdr.push(1);
+            hdr.extend(a.ip().octets())
+        }
+        TargetAddr::Ip(SocketAddr::V6(a)) => {
+            hdr.push(3);
+            hdr.extend(a.ip().octets())
+        }
+        TargetAddr::Domain(h, _) => {
+            if h.is_empty() || h.len() > 255 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            hdr.extend([2, h.len() as u8]);
+            hdr.extend(h.bytes());
+        }
+    }
+    Ok(())
+}
+
 pub struct VlessOutbound {
     node: Node,
     ctx: DialContext,
@@ -17,6 +97,7 @@ pub struct VlessOutbound {
 
 impl VlessOutbound {
     pub fn new(node: Node, ctx: DialContext) -> Result<Self, String> {
+        validate(&node)?;
         let uid_str = node.uuid.as_deref().unwrap_or("");
         let parsed =
             uuid::Uuid::parse_str(uid_str).map_err(|_| "VLESS UUID 格式无效".to_string())?;
@@ -51,6 +132,11 @@ impl Outbound for VlessOutbound {
                     "节点 udp 未启用",
                 ));
             }
+            #[cfg(feature = "vision")]
+            if self.node.flow.as_deref() == Some(FLOW) {
+                let stream = self.connect(target, 3).await?;
+                return xudp::session(stream, target);
+            }
             let stream = self.connect(target, 2).await?;
             Ok(super::framed(stream, super::Framing::Vless))
         })
@@ -63,38 +149,51 @@ impl VlessOutbound {
                 .ctx
                 .dial_server(&self.node.server, self.node.port)
                 .await?;
-            let mut stream = apply_transport(
-                base,
-                &self.node,
-                self.ctx.pinned_sha256.as_deref(),
-                self.ctx.skip_verify,
-            )
-            .await?;
-
-            // VLESS v0 Request: ver(0) + uuid(16) + addons_len(1) + cmd(1=TCP) + port(2 BE) + atyp + addr
             let mut hdr = Vec::with_capacity(64);
-            hdr.push(0); // version
-            hdr.extend_from_slice(&self.uuid_bytes);
-            hdr.push(0); // addons len
-            hdr.push(command);
-            hdr.extend_from_slice(&target.port().to_be_bytes());
-            match target {
-                TargetAddr::Ip(SocketAddr::V4(v4)) => {
-                    hdr.push(1);
-                    hdr.extend_from_slice(&v4.ip().octets());
-                }
-                TargetAddr::Domain(host, _) => {
-                    hdr.push(2);
-                    let b = host.as_bytes();
-                    let l = b.len().min(255);
-                    hdr.push(l as u8);
-                    hdr.extend_from_slice(&b[..l]);
-                }
-                TargetAddr::Ip(SocketAddr::V6(v6)) => {
-                    hdr.push(3);
-                    hdr.extend_from_slice(&v6.ip().octets());
-                }
+            hdr.push(0);
+            hdr.extend(self.uuid_bytes);
+            #[cfg(feature = "vision")]
+            let vision = self.node.flow.as_deref() == Some(FLOW);
+            #[cfg(feature = "vision")]
+            if vision {
+                hdr.extend([18, 10, 16]);
+                hdr.extend(FLOW.bytes());
+            } else {
+                hdr.push(0)
             }
+            #[cfg(not(feature = "vision"))]
+            hdr.push(0);
+            hdr.push(command);
+            if command != 3 {
+                encode_target(&mut hdr, target)?
+            }
+            let mut stream = match self.node.reality_public_key.is_some()
+                || self.node.flow.as_deref() == Some(FLOW)
+            {
+                #[cfg(any(feature = "vision", feature = "reality"))]
+                true => {
+                    let outer = crate::reality::connect(base, &self.node, &self.ctx).await?;
+                    #[cfg(feature = "vision")]
+                    if vision {
+                        return Ok(Box::new(vision::VisionStream::new(
+                            outer,
+                            self.uuid_bytes,
+                            hdr,
+                            command == 1,
+                        )) as BoxStream);
+                    }
+                    Box::new(outer) as BoxStream
+                }
+                _ => {
+                    apply_transport(
+                        base,
+                        &self.node,
+                        self.ctx.pinned_sha256.as_deref(),
+                        self.ctx.skip_verify,
+                    )
+                    .await?
+                }
+            };
             stream.write_all(&hdr).await?;
             stream.flush().await?;
 

@@ -28,7 +28,7 @@ cargo build --locked --release -p rillroute
 
 ## 构建选项
 
-核心库默认不启用可选能力。CLI 默认开启下表中除 tproxy 以外的开关，监听器按 YAML 配置启动。
+核心库默认不启用可选能力。CLI 默认关闭 tproxy、reality 和 vision，其余开关默认开启，监听器按 YAML 配置启动。
 
 | Feature | 内容 |
 |---|---|
@@ -41,6 +41,10 @@ cargo build --locked --release -p rillroute
 | controller-ws | 实时流量、连接、内存和日志订阅 |
 | udp | SOCKS5 关联、按内存分档的会话表和 UDP 出站 |
 | tproxy | 可选 Linux IPv4/IPv6 透明 TCP 与 UDP 入站 |
+| reality | VLESS REALITY 客户端、X25519 认证和可选 ClientHello 模板 |
+| vision | VLESS XTLS-Vision 流控和内层 TLS 直通，与 udp 组合支持 XUDP |
+
+需要 REALITY 和 Vision 时使用 `cargo build --locked --release -p rillroute --features reality,vision`。参阅 [VLESS 配置、指纹能力与验证范围](docs/vless.md)。
 
 在配置中添加 `udp: true` 开启 SOCKS5 UDP，单独为允许转发的代理节点设置同名选项。详见[配置说明](docs/configuration.md)和[体积与测试报告](docs/phase2.md)。
 

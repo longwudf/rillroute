@@ -64,3 +64,46 @@ fn local_provider_relative_to_config() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn vless_feature_gates_and_parameters() {
+    let proxy = |extra: &str| {
+        Config::from_yaml(&format!("mixed-port: 7799\nproxies:\n - {{name: test, type: vless, server: node.example, servername: origin.example, port: 443, uuid: 99999999-0000-4000-8000-000000000002, tls: true, {extra}}}\nrules: ['MATCH,test']"))
+    };
+    let ro="reality-opts: {public-key: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc', short-id: 'ab12'}";
+    let flow = "flow: xtls-rprx-vision";
+    for (extra, enabled, feature) in [
+        (ro, cfg!(feature = "reality"), "reality"),
+        (flow, cfg!(feature = "vision"), "vision"),
+    ] {
+        let result = proxy(extra);
+        if enabled {
+            Engine::builder(result.unwrap()).build().unwrap();
+        } else {
+            assert!(result
+                .err()
+                .unwrap()
+                .contains(&format!("FeatureDisabled: {feature}")))
+        }
+    }
+    for bad in [
+        "flow: xtls-other",
+        "reality-opts: {}",
+        "reality-opts: {public-key: bad}",
+        &ro.replace("ab12", "123"),
+        &ro.replace("ab12", "gg"),
+        &ro.replace("ab12", "123456781234567812"),
+        &format!("{ro}, skip-cert-verify: true"),
+        &format!("{flow}, network: ws"),
+        &format!("{ro}, client-fingerprint: unknown"),
+    ] {
+        assert!(proxy(bad).is_err(), "{bad}")
+    }
+    if cfg!(all(feature = "vision", feature = "reality")) {
+        let cfg = proxy(&format!("{ro}, {flow}, client-fingerprint: firefox")).unwrap();
+        let nodes = cfg.all_nodes();
+        assert_eq!(nodes[0].reality_short_id.as_deref(), Some("ab12"));
+        assert_eq!(nodes[0].client_fingerprint.as_deref(), Some("firefox"));
+        Engine::builder(cfg).build().unwrap();
+    }
+}

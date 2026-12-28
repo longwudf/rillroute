@@ -61,6 +61,9 @@ impl DialContext {
 }
 
 pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>, String> {
+    if node.kind != "vless" {
+        vless::validate(&node)?;
+    }
     match node.kind.as_str() {
         "direct" => Ok(Arc::new(socks_http::DirectOutbound::new(ctx.upstream_dns))),
         "reject" => Ok(Arc::new(socks_http::RejectOutbound::new(false))),

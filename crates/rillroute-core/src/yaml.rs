@@ -85,11 +85,15 @@ impl AppConfig {
             return Err("proxies 含无效、重复、受限地址或超限节点".into());
         }
         for (i, (n, item)) in bundle.nodes.iter().zip(nodes).enumerate() {
-            if n.flow.as_deref().is_some_and(|x| !x.is_empty())
-                || item.get("reality-opts").is_some()
+            if ["flow", "client-fingerprint"]
+                .iter()
+                .any(|k| item.get(k).is_some_and(|v| !v.is_string()))
             {
-                return Err(format!("proxies[{i}] 暂不支持此 flow 或 REALITY"));
+                return Err(format!(
+                    "proxies[{i}] flow 和 client-fingerprint 必须是字符串"
+                ));
             }
+            crate::outbound::vless::validate(n).map_err(|e| format!("proxies[{i}] {e}"))?;
             if item.get("fingerprint").is_some() && n.fingerprint.is_none() {
                 return Err(format!("proxies[{i}] 证书指纹无效"));
             }

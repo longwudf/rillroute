@@ -663,6 +663,12 @@ where
             return Ok(());
         }
         w.write_all(&buf[..n]).await?;
+        // A buffered outer TLS writer can accept a complete record while the
+        // underlying transport is backpressured. Drain it before awaiting input.
+        #[cfg(any(feature = "reality", feature = "vision"))]
+        if is_up {
+            w.flush().await?;
+        }
         flow_counter.fetch_add(n as u64, Ordering::Relaxed);
         if let Some(ref st) = state_opt {
             if is_up {

@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Ultra-light, zero-GC Rust proxy and routing engine"
 
 [features]
+reality = ["rillroute-core/reality"]
+vision = ["rillroute-core/vision"]
 tproxy = ["udp","rillroute-core/tproxy"]
 udp = ["rillroute-core/udp"]
 controller-ws = ["controller","dep:sha1","dep:base64","dep:windows-sys"]

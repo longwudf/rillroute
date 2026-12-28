@@ -11,6 +11,8 @@ pub mod netutil;
 pub mod outbound;
 #[cfg(feature = "quic")]
 pub mod quic_crypto;
+#[cfg(any(feature = "reality", feature = "vision"))]
+mod reality;
 pub mod rules;
 mod state;
 pub mod sub;
