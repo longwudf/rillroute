@@ -4,10 +4,10 @@
 
 RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端。单线程 Tokio 运行时配合连接配额、按需解码的域名规则和有界缓存，控制常驻开销。
 
-| v0.2.0 全功能构建 | AArch64 Linux musl |
-|---|---:|
-| 静态 ELF | 3.340 MiB |
-| XZ，单线程级别 6 | 1.779 MiB |
+| v0.3.0 · AArch64 Linux musl | 默认路由器档 | 全功能档 |
+|---|---:|---:|
+| 静态 ELF | 3.338 MiB | 3.538 MiB |
+| XZ，单线程级别 6 | 1.778 MiB | 1.866 MiB |
 
 - **精准断连**。切换策略或热重载时重算活动 TCP 与 UDP 流的实际出口，保留仍经同一出口的连接。节点端点、凭据或链式拨号路径变化会触发重评估。
 - **智能选优**。支持 select、url-test、fallback、load-balance，自动测试共用四个并发槽位，并通过延迟容差降低频繁切换。
@@ -28,7 +28,7 @@ cargo build --locked --release -p rillroute
 
 ## 构建选项
 
-核心库默认不启用可选能力。CLI 默认关闭 tproxy、reality 和 vision，其余开关默认开启，监听器按 YAML 配置启动。
+核心库默认不启用可选能力。CLI 默认关闭 tproxy、reality、vision、wireguard 和 tun，其余开关默认开启，监听器按 YAML 配置启动。
 
 | Feature | 内容 |
 |---|---|
@@ -42,11 +42,15 @@ cargo build --locked --release -p rillroute
 | udp | SOCKS5 关联、按内存分档的会话表和 UDP 出站 |
 | tproxy | 可选 Linux IPv4/IPv6 透明 TCP 与 UDP 入站 |
 | reality | VLESS REALITY 客户端、X25519 认证和可选 ClientHello 模板 |
+| wireguard | 可选双栈 WireGuard TCP/UDP 出站，支持隧道内 DNS |
+| tun | 可选 Linux 原生 TUN 与宿主 IP 设备注入，支持 Fake-IP 和 DNS 劫持 |
 | vision | VLESS XTLS-Vision 流控和内层 TLS 直通，与 udp 组合支持 XUDP |
+
+[WireGuard](docs/wireguard.md) 与 [TUN](docs/tun.md) 共享轻量用户态 TCP 栈，按内存分档限制收发缓冲。可通过 `--features wireguard,tun` 同时开启。TUN 路由由宿主配置，Windows 与 macOS 需由宿主注入设备。
 
 需要 REALITY 和 Vision 时使用 `cargo build --locked --release -p rillroute --features reality,vision`。参阅 [VLESS 配置、指纹能力与验证范围](docs/vless.md)。
 
-在配置中添加 `udp: true` 开启 SOCKS5 UDP，单独为允许转发的代理节点设置同名选项。详见[配置说明](docs/configuration.md)和[体积与测试报告](docs/phase2.md)。
+在配置中添加 `udp: true` 开启 SOCKS5 UDP，单独为允许转发的代理节点设置同名选项。详见[配置说明](docs/configuration.md)和[体积与测试报告](docs/benchmarks.md)。
 
 ```sh
 cargo build --locked --release -p rillroute --no-default-features --features yaml,dns
@@ -55,6 +59,6 @@ cargo build --locked --release --workspace --all-features --target aarch64-unkno
 
 ## 使用指南
 
-[配置与重载](docs/configuration.md) · [嵌入 API](docs/embedding.md) · [资源基线](docs/baseline.md) · [版本记录](CHANGELOG.md) · [English](README.en.md)
+[配置与重载](docs/configuration.md) · [嵌入 API](docs/embedding.md) · [可运行的路由器示例](examples/router-embed) · [资源基线](docs/baseline.md) · [版本记录](CHANGELOG.md) · [English](README.en.md)
 
 使用 [GNU GPL v3.0 only](LICENSE)。代码来源见 [NOTICE](NOTICE)，规则数据见 [快照清单](crates/rillroute-core/geosite/README.md)。

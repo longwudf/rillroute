@@ -32,3 +32,9 @@ Web UI、认证策略、进程信号和控制器属于宿主。Core 不会自行
 ## UDP
 
 启用 `udp` 后，出站通过 `Outbound::dial_udp` 按目标建立 `UdpSession`。send 和 recv 每次处理一份完整数据报。默认实现返回 Unsupported。流式协议接收端应跨发送操作保留未完成的读取。使用 `EngineHandle::udp_sessions()` 观察当前会话数，退出前等待 `shutdown().await` 收回连接和队列配额。
+
+## 可运行示例
+
+`cargo run --locked -p router-embed` 运行[路由器集成示例](../examples/router-embed)。示例不需要 YAML，可随最小核心构建。回调不得同步执行耗时查询或阻塞写入。更新配置前先保留宿主原始 YAML，尤其是不会通过 JSON 序列化的设备与密钥字段。设备变更需要重启时，reload 会保留旧实例。
+
+启用 tun 时可调用 `EngineBuilder::tun_device` 注入宿主 IP 设备。每次 read 和 write 对应完整 IP 报文，read 必须支持取消。设备在引擎关闭时释放。参阅 [TUN 平台边界](tun.md)。

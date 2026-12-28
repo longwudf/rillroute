@@ -1,6 +1,11 @@
 # RillRoute 版本记录
 
-## 开发中
+## v0.3.0
+
+- 可选 WireGuard 出站支持 IPv4、IPv6、隧道内 DNS、会话复用和密钥轮换。Linux 内核对端已验证双向 TCP、UDP 与原连接跨换钥收发。
+- Linux TUN 与宿主注入设备共享透明分流、DNS 劫持、Fake-IP 回包还原与精准断连。路由由宿主管理。
+- 用户态 TCP 按 16、32、64 KiB 单向窗口分档，收发缓冲与并发数共用引擎配额。
+- 增加可运行的 router-embed 示例、双档体积检查及独立内核对端回归。
 
 - VLESS 可选 REALITY 与 XTLS-Vision，支持单会话 XUDP 和内层 TLS 1.3 的双向直通。
 - TPROXY 透明回包套接字按会话复用。畸形数据报计入错误统计，后续报文继续转发。

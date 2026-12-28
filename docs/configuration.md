@@ -8,7 +8,7 @@
 
 - mixed-port、port、socks-port、redir-port 分别配置混合、HTTP、SOCKS5 和 Linux IPv4 透明 TCP 入口。0 表示关闭。bind-address 使用 IP 或 *。allow-lan 默认关闭。authentication 为 user:password 字符串列表。请限制配置文件读取权限。
 - mode 支持 rule、global 和 direct。规则按声明顺序匹配，未命中时直连。global 默认选择首个策略组，未配置组时使用 DIRECT。建议明确设置 MATCH。log-level 可用 debug、info、warning、error、silent，当前仅保存该设置，诊断错误由 CLI 输出。
-- proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。QUIC 出站可承载 TCP 和 UDP。
+- proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic、wireguard。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。QUIC 出站可承载 TCP 和 UDP。
 - proxy-groups 支持 select、url-test、fallback、load-balance。测速和订阅地址会产生外部网络请求。rules 支持域名、IP 网段、端口、GeoSite、GEOIP、RULE-SET、MATCH 等。GEOIP 仅含内置的 PRIVATE、LAN、TELEGRAM 和精简 CN IPv4 范围。
 - rule-providers 使用 file + path 或 http + HTTPS URL，支持 domain、ipcidr、classical 的文本或 YAML payload。文件相对主配置解析。远程规则集启动时加载，失败会阻止发布候选配置，更新间隔按整小时处理。外部二进制 MRS 提供器尚未接入。内置 GeoSite 从核心库中的快照按需解码。
 - dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，透明部署需配合 Linux REDIRECT 或 TPROXY 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp:// 或 https:// 地址。nameserver-policy 每个匹配模式指定一个字符串上游。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
@@ -44,6 +44,8 @@ rules:
 SOCKS5 的 TCP 控制连接决定关联寿命。客户端需保持控制连接，并从同一 IP 和端口发送数据报。支持 SOCKS5 未分片帧。配置节点也需要设置 `udp: true`。DIRECT、SOCKS5、Shadowsocks、Trojan、VMess、VLESS、Hysteria2 和 TUIC v5 支持转发。TUIC 可选 `udp-relay-mode: native` 或 `quic`。REJECT、缺少 UDP 能力的节点和不支持的链路会记录错误。QUIC UDP 不接受 dialer-proxy。其他链式配置请确保中继声明 UDP 能力。
 
 内存档位将全局会话限制为 64、128 或 256。udp-max-sessions 可进一步收紧，范围 1 到 256。单源 IP 上限为全局的一半，至少 1 条。空闲超时范围 1 到 3600 秒。队列每会话至多 4 包，另有共享字节配额。4 KiB 缓冲池至多保留 16 块，大包使用后释放。Fake-IP 作为客户端原始目标保存在会话里，分流与拨号使用反查域名，回复使用原始地址和端口。
+
+可选 [WireGuard 出站](wireguard.md) 支持 IP 双栈与远端域名解析。可选 [TUN](tun.md) 在 Linux 上创建独立设备，宿主配置路由。TUN 参数变化需要重启，其他节点及策略变更可热重载。
 
 Linux 下启用 `tproxy` 并配置 `tproxy-port` 可同时监听 TCP 和 UDP。此时 udp 默认开启，显式禁用会校验失败。bind-address 按 IPv4 或 IPv6 指定，非回环绑定还需 allow-lan。redir-port 使用独立端口。宿主负责透明套接字权限、流量标记、策略路由和防火墙，需排除代理自身出站。TCP 支持 TLS SNI 与 HTTP Host 嗅探，UDP 支持 Fake-IP 反查。
 
