@@ -314,7 +314,7 @@ impl Sockets {
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         let buf = || tcp::SocketBuffer::new(vec![0; self.budget.window]);
         let mut s = tcp::Socket::new(buf(), buf());
-        s.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+        s.set_timeout(Some(smoltcp::time::Duration::from_secs(300)));
         if listen {
             s.listen(local).map_err(|_| io::ErrorKind::InvalidInput)?
         } else {
