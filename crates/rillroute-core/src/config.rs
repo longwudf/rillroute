@@ -134,6 +134,8 @@ pub struct Node {
     pub family: Option<String>,
     #[serde(default)]
     pub udp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_relay_mode: Option<String>,
 }
 
 impl Node {

@@ -218,7 +218,16 @@ impl ServerCertVerifier for SkipCertVerifier {
 }
 
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls_rustcrypto::provider())
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let provider = rustls_rustcrypto::provider();
+            #[cfg(feature = "quic")]
+            let provider = crate::quic_crypto::enable_quic_suites(provider);
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 pub fn build_tls_config(

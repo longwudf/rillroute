@@ -676,6 +676,7 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         disable_reuse: val_bool(v, "disable-reuse"),
         dialer_proxy: val_str(v, "dialer-proxy"),
         udp: val_bool(v, "udp"),
+        udp_relay_mode: val_str(v, "udp-relay-mode"),
         ..Default::default()
     };
 
