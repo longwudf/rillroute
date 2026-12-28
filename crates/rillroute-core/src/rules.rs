@@ -301,7 +301,6 @@ const COMPAT_DIRECT: &[&str] = &[
     "maoyan.net",
     "huawei.net",
     "zte.com",
-    "zteplus.org",
     "360img.com",
 ];
 
@@ -771,6 +770,22 @@ pub fn _unused_ip_imports(_: (Ipv4Addr, Ipv6Addr)) {}
 #[cfg(test)]
 mod overview_tests {
     use super::*;
+
+    #[test]
+    fn host_specific_domain_uses_explicit_rule() {
+        let mut cfg = AppConfig {
+            enabled: true,
+            mode: RunMode::Rule,
+            ..Default::default()
+        };
+        cfg.rules.preset = RulePreset::BypassCn;
+        let host = "zteplus.org";
+        let rule = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(rule.evaluate(host, None, 443, None, None).is_proxy);
+        cfg.rules.extra_direct.push(host.to_string());
+        let rule = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(!rule.evaluate(host, None, 443, None, None).is_proxy);
+    }
 
     #[test]
     fn direct_keeps_rule_mappings_but_changes_egress() {

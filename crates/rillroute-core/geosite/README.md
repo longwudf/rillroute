@@ -5,7 +5,7 @@
 ## 上游来源与致谢
 
 - 规则数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/tree/8b7549438a0fcd7d7c925b1d7fc0351402774eb6)（快照时间 `2026-12-24 10:59:54 UTC`），其原始路径、条目数与 SHA-256 校验值记录在 [lock.json](lock.json) 中。
-- 上游域名数据汇总自 [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)、[dnsmasq-china-list](https://github.com/felixonmars/dnsmasq-china-list) 等开源社区项目，具体许可请遵循对应上游仓库声明。
+- 上游域名数据汇总自 [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)、[dnsmasq-china-list](https://github.com/felixonmars/dnsmasq-china-list) 等开源社区项目，具体许可请遵循对应上游仓库声明。MetaCubeX 构建工程采用 [GPL v3](https://github.com/MetaCubeX/meta-rules-dat/blob/master/LICENSE)；域名数据上游保留各自许可，包括 [v2fly MIT](LICENSE-v2fly-MIT.txt) 与 [dnsmasq-china-list WTFPL](LICENSE-dnsmasq-WTFPL.txt)。本项目代码 GPL-3.0-only，不将第三方数据重新授权。
 
 ## 文件映射
 

@@ -102,3 +102,16 @@ Linux x86_64 musl 在 WSL2 独立网络命名空间通过 57 项工作区测试�
 上限按引擎共享。每个用户态 TCP 套接字有收发两个窗口，TUN 转入 WireGuard 的单条 TCP 连接会占两个套接字。表中配额不含协议状态、任务、NAT、密钥、队列、系统内核缓冲或分配器开销。
 
 更多配置见 [WireGuard](wireguard.md)、[TUN](tun.md)、[VLESS](vless.md) 和 [嵌入示例](../examples/router-embed)。
+
+## Phase 4 发布前复验（2026-12-28）
+
+Windows GNU / Rust 1.96.0 本机实际复验：默认档 41 项通过、全功能档 54 项通过；两档各有一个依赖独立 QUIC/H3 回显设施的旧用例被明确忽略。格式检查及两档 Clippy `-D warnings` 通过。移除宿主专用域名硬编码并添加显式直连规则回归。
+
+| AArch64 musl（本轮构建） | 默认 | 全功能 |
+|---|---:|---:|
+| ELF 字节 | 3,499,648 | 3,710,080 |
+| XZ preset 6 字节（本机 Python liblzma） | 1,864,856 | 1,956,700 |
+| 静态 ELF | 通过 | 通过 |
+| 禁用原生密码库有效依赖 | 通过 | 通过 |
+
+ELF SHA256：默认 `5f401dbfee0f6393377ed5108a3c420c4c04f303dd400a6bbe2f661679c25f0c`，全功能 `074f9dbe5c881e66635a9223886d728cf2c1f505fd94339c32aff68b0d0a1990`。以上为本机构建，不替代 GitHub Release 实际产物摘要；本轮未重新测量路由器 RSS 或真实第三方节点。GitHub Release 必须等 CI 和所有平台构建通过后自动发布。

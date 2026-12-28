@@ -14,6 +14,10 @@ RillRoute 面向低内存路由器、嵌入式 Linux、容器和桌面客户端�
 - **低内存**。CLI 在 Linux 按内存容量选择 64、160 或 256 个连接槽位。其他平台默认 160 个。真机 RSS 需按具体负载测量。
 - **可嵌入**。应用可直接使用 [rillroute-core](crates/rillroute-core)，自行管理运行时、存储和界面。
 
+以上为 Phase 4 前已实测基线。WSL2 Linux musl 原生 TUN + 内核 WireGuard 32 条轻载 TCP 流 RSS **4.625 MiB**，非路由器实测或峰值上限，详见[实测说明](docs/benchmarks.md)。
+
+[下载多平台构建](https://github.com/longwudf/rillroute/releases) · [下游迁移与回滚指南](docs/migration.md)
+
 ## 快速开始
 
 在工作区根目录使用 Rust 1.96.0 和 Cargo。Windows 可用 GNU 工具链配 MinGW-w64 或 MSVC 配 Visual Studio C++ 链接工具。

@@ -2,7 +2,7 @@
 
 A lightweight Rust proxy and routing engine for embedded Linux, containers and desktop clients. A single-threaded Tokio runtime, bounded connections and lazy GeoSite decoding keep memory use predictable. The engine uses no garbage collector.
 
-On AArch64 Linux musl, v0.3.0 measures 3.338 MiB by default and 3.538 MiB with all features. XZ preset 6 reduces those files to 1.778 and 1.866 MiB respectively. Memory consumption depends on traffic, rules and the host.
+On AArch64 Linux musl, v0.3.0 measures 3.338 MiB by default and 3.538 MiB with all features. XZ preset 6 reduces those files to 1.778 and 1.866 MiB respectively. These figures are the measured pre-Phase-4 baseline. WSL2 Linux musl with native TUN and kernel WireGuard measured 4.625 MiB RSS under 32 established light-load TCP flows (not a router benchmark or peak limit). See [measurements and limits](docs/benchmarks.md).
 
 ```sh
 cargo run --locked --release -p rillroute -- -t -f configs/minimal.yaml
@@ -18,5 +18,7 @@ Enable the optional `reality` and `vision` features with `--features reality,vis
 Build with `--features wireguard,tun` to add dual-stack [WireGuard](docs/wireguard.md) outbound connections and [TUN](docs/tun.md) ingress. Both features share a bounded smoltcp TCP stack. Raw UDP packets use the existing session table and preserve the original Fake-IP on replies. Linux has a native TUN backend. Routes and egress exclusions are host-managed. macOS and Windows require a host-supplied packet device. The package contains no Wintun driver.
 
 Loopback tests cover Linux kernel WireGuard rekeying and injected TUN packets. The [measurement report](docs/benchmarks.md) distinguishes these results from untested platforms and provider services. Run `cargo run --locked -p router-embed` for an offline example of resource limits, host callbacks, reload rollback and shutdown.
+
+See [downstream migration](docs/migration.md) for staged integration and rollback. Download verified multi-platform assets from [Releases](https://github.com/longwudf/rillroute/releases).
 
 Embed [rillroute-core](crates/rillroute-core) in your own Tokio runtime. [GPL-3.0-only](LICENSE) · [Attribution](NOTICE) · [中文](README.md)

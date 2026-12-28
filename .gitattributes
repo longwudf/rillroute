@@ -1,0 +1,13 @@
+* text=auto
+.gitattributes text eol=lf
+*.txt text eol=lf linguist-detectable=false
+*.rs text eol=lf linguist-detectable=true
+*.toml text eol=lf linguist-detectable=false
+*.yaml text eol=lf linguist-detectable=false
+*.yml text eol=lf linguist-detectable=false
+*.sh text eol=lf linguist-detectable=false
+*.ps1 text eol=lf linguist-detectable=false
+*.md text eol=lf linguist-documentation=true
+*.mrs binary linguist-vendored=true
+Cargo.lock text eol=lf linguist-generated=true
+examples/** linguist-documentation=true
