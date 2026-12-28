@@ -173,17 +173,17 @@ pub(crate) struct Nat {
 pub(crate) enum ReturnPath {
     Socks(Arc<UdpSocket>),
     #[cfg(all(target_os = "linux", feature = "tproxy"))]
-    Transparent,
+    Transparent(Option<Arc<UdpSocket>>),
 }
 impl ReturnPath {
-    async fn reply(&self, key: &Key, data: &[u8]) -> io::Result<()> {
+    async fn reply(&mut self, key: &Key, data: &[u8]) -> io::Result<()> {
         match self {
             #[cfg(all(target_os = "linux", feature = "tproxy"))]
-            Self::Transparent => {
+            Self::Transparent(socket) => {
                 let TargetAddr::Ip(addr) = key.original else {
                     return Err(invalid());
                 };
-                crate::tproxy::reply(addr, key.client, data).await?;
+                crate::tproxy::reply(socket, addr, key.client, data).await?;
             }
             Self::Socks(sock) => {
                 sock.send_to(&socks_frame(&key.original, data), key.client)
@@ -283,7 +283,7 @@ impl Association {
         &self,
         client: SocketAddr,
         original: TargetAddr,
-        path: ReturnPath,
+        mut path: ReturnPath,
         data: &[u8],
     ) {
         let st = &self.0;

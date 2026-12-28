@@ -177,14 +177,17 @@ async fn mapped(transparent: bool) {
     h.reload(cfg).await.unwrap();
     if transparent {
         let client = local().await;
-        client.send_to(b"mapped", fake).await.unwrap();
-        let mut buf = [0; 128];
-        let (n, src) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n], b"mapped");
-        assert_eq!(src, fake);
+        let mut buf = vec![0; 65536];
+        for size in [6, 4096, 48000, 17, 32] {
+            let payload = vec![size as u8; size];
+            client.send_to(&payload, fake).await.unwrap();
+            let (n, src) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+            assert_eq!(src, fake);
+        }
     } else {
         roundtrip(&s, fake, b"mapped").await;
     }
