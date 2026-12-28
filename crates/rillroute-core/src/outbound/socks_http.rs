@@ -17,6 +17,47 @@ impl DirectOutbound {
     }
 }
 
+impl DirectOutbound {
+    fn dial_with_policy<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        require_public: bool,
+    ) -> DialFuture<'a> {
+        Box::pin(async move {
+            match target {
+                TargetAddr::Ip(sa) => {
+                    if require_public && !crate::netutil::is_public_ip(sa.ip()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "non-public DIRECT target",
+                        ));
+                    }
+                    let s = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        tokio::net::TcpStream::connect(*sa),
+                    )
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct timeout"))??;
+                    let _ = s.set_nodelay(true);
+                    Ok(Box::new(s) as BoxStream)
+                }
+                TargetAddr::Domain(host, port) => {
+                    // dial_tcp_resolved connects only to the numeric address it checked.
+                    let (s, _) = dial_tcp_resolved(
+                        host,
+                        *port,
+                        self.upstream_dns,
+                        "ipv4_first",
+                        require_public,
+                    )
+                    .await?;
+                    Ok(Box::new(s) as BoxStream)
+                }
+            }
+        })
+    }
+}
+
 impl Outbound for DirectOutbound {
     #[cfg(feature = "udp")]
     fn supports_udp(&self) -> bool {
@@ -33,26 +74,10 @@ impl Outbound for DirectOutbound {
         "direct"
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
-        Box::pin(async move {
-            match target {
-                TargetAddr::Ip(sa) => {
-                    let s = tokio::time::timeout(
-                        std::time::Duration::from_secs(8),
-                        tokio::net::TcpStream::connect(*sa),
-                    )
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct timeout"))??;
-                    let _ = s.set_nodelay(true);
-                    Ok(Box::new(s) as BoxStream)
-                }
-                TargetAddr::Domain(host, port) => {
-                    let (s, _) =
-                        dial_tcp_resolved(host, *port, self.upstream_dns, "ipv4_first", false)
-                            .await?;
-                    Ok(Box::new(s) as BoxStream)
-                }
-            }
-        })
+        self.dial_with_policy(target, false)
+    }
+    fn dial_tcp_public<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        self.dial_with_policy(target, true)
     }
 }
 
@@ -254,6 +279,45 @@ impl HttpOutbound {
     }
 }
 
+fn connect_request(node: &Node, target: &TargetAddr) -> io::Result<String> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP CONNECT target or header",
+        )
+    };
+    let authority = match target {
+        TargetAddr::Domain(host, port) => {
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                SocketAddr::new(ip, *port).to_string()
+            } else if crate::netutil::is_valid_hostname(host.strip_suffix('.').unwrap_or(host)) {
+                format!("{host}:{port}")
+            } else {
+                return Err(invalid());
+            }
+        }
+        TargetAddr::Ip(addr) => addr.to_string(),
+    };
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(u) = node.username.as_deref().filter(|s| !s.is_empty()) {
+        let p = node.password.as_deref().unwrap_or("");
+        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
+    }
+    for (k, v) in &node.headers {
+        http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| invalid())?;
+        http::HeaderValue::from_str(v).map_err(|_| invalid())?;
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    Ok(req)
+}
+
+fn connect_succeeded(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) && fields.next() == Some("200")
+}
+
 impl Outbound for HttpOutbound {
     fn name(&self) -> &str {
         &self.node.name
@@ -263,6 +327,7 @@ impl Outbound for HttpOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
+            let req = connect_request(&self.node, target)?;
             let mut stream = self
                 .ctx
                 .dial_server(&self.node.server, self.node.port)
@@ -277,18 +342,6 @@ impl Outbound for HttpOutbound {
                 )
                 .await?;
             }
-            let addr = target.to_string();
-            let mut req = format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n");
-            if let Some(u) = self.node.username.as_deref().filter(|s| !s.is_empty()) {
-                let p = self.node.password.as_deref().unwrap_or("");
-                let cred =
-                    base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes());
-                req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
-            }
-            for (k, v) in &self.node.headers {
-                req.push_str(&format!("{k}: {v}\r\n"));
-            }
-            req.push_str("\r\n");
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
 
@@ -311,7 +364,7 @@ impl Outbound for HttpOutbound {
                 .ok()
                 .and_then(|s| s.lines().next())
                 .unwrap_or("");
-            if !line.contains(" 200 ") && !line.ends_with(" 200") {
+            if !connect_succeeded(line) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     format!("http connect rejected: {line}"),
@@ -319,5 +372,95 @@ impl Outbound for HttpOutbound {
             }
             Ok(stream)
         })
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    fn ctx() -> DialContext {
+        DialContext {
+            upstream_dns: "127.0.0.1:1".parse().unwrap(),
+            family: "ipv4_only".into(),
+            pinned_sha256: None,
+            skip_verify: false,
+            relay: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_connect_checks_target_and_headers_before_dial() {
+        let n = Node {
+            server: "127.0.0.1".into(),
+            port: 1,
+            ..Node::default()
+        };
+        let invalid = TargetAddr::Domain("example.org\n".into(), 443);
+        assert_eq!(
+            HttpOutbound::new(n.clone(), ctx())
+                .dial_tcp(&invalid)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let good = TargetAddr::Domain("example.org".into(), 443);
+        assert!(connect_request(&n, &good)
+            .unwrap()
+            .starts_with("CONNECT example.org:443 HTTP/1.1\r\n"));
+        for (k, v) in [("Bad\rKey", "ok"), ("Test", "bad\nvalue")] {
+            let mut n = n.clone();
+            n.headers.insert(k.into(), v.into());
+            assert_eq!(
+                HttpOutbound::new(n, ctx())
+                    .dial_tcp(&good)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(connect_succeeded("HTTP/1.1 200 OK"));
+        assert!(connect_succeeded("HTTP/1.0 200"));
+        assert!(!connect_succeeded("HTTP/1.1 500 status 200"));
+        assert!(!connect_succeeded("HTTP/1.1 2000"));
+    }
+
+    #[tokio::test]
+    async fn public_direct_policy_applies_to_numeric_and_resolved_destinations() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct = DirectOutbound::new(upstream.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let private = TargetAddr::Ip(listener.local_addr().unwrap());
+        assert_eq!(
+            direct.dial_tcp_public(&private).await.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(direct.dial_tcp(&private).await.is_ok());
+
+        let domain = TargetAddr::Domain("fixture.invalid".into(), private.port());
+        let responder = async {
+            for _ in 0..2 {
+                let mut buf = [0; 512];
+                let (len, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                let mut answer = buf[..len].to_vec();
+                answer[2] = 0x81;
+                if answer[len - 3] == 1 {
+                    answer[7] = 1;
+                    answer.extend_from_slice(
+                        b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x00\x00\x04\x7f\x00\x00\x01",
+                    );
+                }
+                upstream.send_to(&answer, peer).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(direct.dial_tcp_public(&domain), responder);
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

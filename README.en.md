@@ -9,7 +9,7 @@ cargo run --locked --release -p rillroute -- -t -f configs/minimal.yaml
 cargo run --locked --release -p rillroute -- -f configs/minimal.yaml
 ```
 
-The example binds a local HTTP and SOCKS5 TCP listener on port 7890. Send SIGHUP on Unix or use the optional REST controller to reload the file. Existing flows stay connected when their outbound remains unchanged. Automatic groups share a four-probe budget and use latency tolerance to limit unnecessary switches.
+The example binds a local HTTP and SOCKS5 TCP listener on port 7890. Starting with v0.3.1, non-transparent DIRECT TCP destinations and outbound delay probes require public IPs; transparent/TUN LAN routing remains supported. Controller WebSocket clients must answer Ping frames, and unsupported Hysteria2 obfuscation (including salamander) is rejected instead of silently ignored. Send SIGHUP on Unix or use the optional REST controller to reload the file. Existing flows stay connected when their outbound remains unchanged. Automatic groups share a four-probe budget and use latency tolerance to limit unnecessary switches.
 
 Set `udp: true` globally and on UDP-capable nodes. The controller supports authenticated streams for traffic, memory, logs and connections. Enable `tproxy` at build time for transparent IPv4 and IPv6 listeners on Linux.
 

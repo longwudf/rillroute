@@ -139,10 +139,12 @@ fn live_websockets() {
         }
         r
     };
-    let frame = |r: &mut BufReader<TcpStream>, op: u8| {
+    let pongs = std::cell::Cell::new(0usize);
+    let frame = |r: &mut BufReader<TcpStream>, op: u8| loop {
         let mut b = [0; 2];
         r.read_exact(&mut b).unwrap();
-        assert_eq!(b[0], 128 | op);
+        let received = b[0];
+        assert!(received == (128 | op) || received == 137);
         let n = match b[1] {
             126 => {
                 r.read_exact(&mut b).unwrap();
@@ -153,11 +155,26 @@ fn live_websockets() {
         };
         let mut v = vec![0; n];
         r.read_exact(&mut v).unwrap();
-        v
+        if received == 137 {
+            assert!(n <= 125);
+            let mask = [1u8, 2, 3, 4];
+            let mut pong = vec![0x8a, 0x80 | n as u8];
+            pong.extend(mask);
+            pong.extend(v.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            r.get_mut().write_all(&pong).unwrap();
+            pongs.set(pongs.get() + 1);
+            continue;
+        }
+        break v;
     };
     let json =
         |r: &mut BufReader<TcpStream>| serde_json::from_slice::<Value>(&frame(r, 1)).unwrap();
     open("/traffic?token=wrong", "", 401);
+    open(
+        "/traffic?token=wrong",
+        "Authorization: Bearer test\r\n",
+        401,
+    );
     open("/traffic", "Authorization: Bearer bad\r\n", 401);
     let mut traffic = open("/traffic", "Authorization: Bearer test\r\n", 101);
     assert!(json(&mut traffic)["up"].is_number());
@@ -193,54 +210,50 @@ fn live_websockets() {
     echo.send_to(&buf[..n], src).unwrap();
     client.recv_from(&mut buf).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Production policy forbids mixed DIRECT TCP to a private static host.
+    // Successful TCP forwarding, hot reload and counters are covered by the
+    // core live mixed relay test, without relaxing the production policy.
     let mut tcp = TcpStream::connect(mixed).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut req = vec![5, 1, 0, 5, 1, 0, 3, 12];
-    req.extend(b"echo.example");
-    req.extend(listener.local_addr().unwrap().port().to_be_bytes());
-    tcp.write_all(&req).unwrap();
+    tcp.write_all(b"\x05\x01\x00\x05\x01\x00\x03\x0cecho.example\x01\xbb")
+        .unwrap();
     tcp.read_exact(&mut ack).unwrap();
-    assert_eq!(&ack[..4], &[5, 0, 5, 0]);
-    let _peer = listener.accept().unwrap();
+    assert_eq!(&ack[..4], &[5, 0, 5, 5]);
     let mut con = open("/connections?interval=100&token=test", "", 101);
     let check = |snapshot: Value| {
         let rows = snapshot["connections"].as_array().unwrap();
-        for (net, port) in [
-            ("tcp", listener.local_addr().unwrap().port()),
-            ("udp", echo.local_addr().unwrap().port()),
+        assert!(rows.iter().all(|f| f["metadata"]["network"] != "tcp"));
+        let (net, port) = ("udp", echo.local_addr().unwrap().port());
+        let f = rows
+            .iter()
+            .find(|f| f["metadata"]["network"] == net)
+            .unwrap();
+        let m = &f["metadata"];
+        for k in [
+            "id",
+            "upload",
+            "download",
+            "start",
+            "chains",
+            "rule",
+            "rulePayload",
         ] {
-            let f = rows
-                .iter()
-                .find(|f| f["metadata"]["network"] == net)
-                .unwrap();
-            let m = &f["metadata"];
-            for k in [
-                "id",
-                "upload",
-                "download",
-                "start",
-                "chains",
-                "rule",
-                "rulePayload",
-            ] {
-                assert!(!f[k].is_null(), "{k} {f}")
-            }
-            for k in [
-                "type",
-                "sourceIP",
-                "sourcePort",
-                "destinationIP",
-                "destinationPort",
-                "host",
-            ] {
-                assert!(m[k].is_string(), "{k} {f}")
-            }
-            assert_eq!(m["network"], net);
-            assert_eq!(m["destinationPort"], port.to_string());
-            assert_eq!(f["start"].as_str().unwrap().len(), 20);
-            assert!(f["start"].as_str().unwrap().ends_with('Z'));
+            assert!(!f[k].is_null(), "{k} {f}")
         }
+        for k in [
+            "type",
+            "sourceIP",
+            "sourcePort",
+            "destinationIP",
+            "destinationPort",
+            "host",
+        ] {
+            assert!(m[k].is_string(), "{k} {f}")
+        }
+        assert_eq!(m["network"], net);
+        assert_eq!(m["destinationPort"], port.to_string());
+        assert_eq!(f["start"].as_str().unwrap().len(), 20);
+        assert!(f["start"].as_str().unwrap().ends_with('Z'));
     };
     check(json(&mut con));
     check(json(&mut con));
@@ -259,9 +272,13 @@ fn live_websockets() {
     let sample = json(&mut traffic);
     assert!(sample["down"].as_u64().unwrap() > 0);
     if std::env::var_os("RILLROUTE_LONG_WS").is_some() {
-        for _ in 0..21 {
+        for _ in 0..35 {
             assert!(json(&mut traffic)["up"].is_number())
         }
+        assert!(
+            pongs.get() > 0,
+            "a long-lived stream must answer the server heartbeat"
+        );
     }
     traffic
         .get_mut()

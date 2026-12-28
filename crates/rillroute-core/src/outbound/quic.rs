@@ -67,6 +67,9 @@ async fn read_quic_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
 struct QuicBiStream {
     send: SendStream,
     recv: RecvStream,
+    // Quinn's connection does not own its Endpoint. Keep both the endpoint and
+    // HTTP/3 control stream for this generation until its last user closes.
+    _hy2: Option<Arc<Hy2ConnState>>,
 }
 
 impl AsyncRead for QuicBiStream {
@@ -438,21 +441,53 @@ pub struct Hysteria2Outbound {
     ctx: DialContext,
     #[cfg(feature = "udp")]
     hubs: datagram::Hubs,
-    state: Arc<Mutex<Option<Hy2ConnState>>>,
+    state: Arc<Mutex<Option<Arc<Hy2ConnState>>>>,
+}
+
+async fn read_hy2_tcp_response(r: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    let status = r.read_u8().await?;
+    let msg_len = read_quic_varint(r).await?;
+    if msg_len > 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized Hysteria2 response message",
+        ));
+    }
+    let mut msg = vec![0; msg_len as usize];
+    r.read_exact(&mut msg).await?;
+    let pad_len = read_quic_varint(r).await?;
+    if pad_len > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized Hysteria2 response padding",
+        ));
+    }
+    let mut pad = vec![0; pad_len as usize];
+    r.read_exact(&mut pad).await?;
+    if status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("hy2 err: {}", String::from_utf8_lossy(&msg)),
+        ));
+    }
+    Ok(())
 }
 
 impl Hysteria2Outbound {
-    pub fn new(node: Node, ctx: DialContext) -> Self {
-        Self {
+    pub fn new(node: Node, ctx: DialContext) -> Result<Self, String> {
+        if node.obfs.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Err("Hysteria2 obfuscation is not supported".into());
+        }
+        Ok(Self {
             node,
             ctx,
             #[cfg(feature = "udp")]
             hubs: Default::default(),
             state: Arc::new(Mutex::new(None)),
-        }
+        })
     }
 
-    async fn get_conn(&self) -> io::Result<Connection> {
+    async fn get_conn(&self) -> io::Result<Arc<Hy2ConnState>> {
         let hop_secs = self.node.hop_interval.unwrap_or(30).max(10) as u64;
         let has_hopping = self
             .node
@@ -464,7 +499,7 @@ impl Hysteria2Outbound {
         if let Some(ref st) = *guard {
             let expired = has_hopping && st.created.elapsed() > Duration::from_secs(hop_secs);
             if st.conn.close_reason().is_none() && !expired {
-                return Ok(st.conn.clone());
+                return Ok(st.clone());
             }
         }
         let port = pick_hop_port(self.node.ports.as_deref(), self.node.port);
@@ -494,14 +529,14 @@ impl Hysteria2Outbound {
 
         // Verify HTTP/3 HEADERS response contains status 233
         let ftype = read_quic_varint(&mut r).await?;
-        let flen = read_quic_varint(&mut r).await? as usize;
+        let flen = read_quic_varint(&mut r).await?;
         if ftype != 0x01 || flen > 8192 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Hysteria2 认证响应无效",
             ));
         }
-        let mut resp_hdr = vec![0u8; flen];
+        let mut resp_hdr = vec![0u8; flen as usize];
         r.read_exact(&mut resp_hdr)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
@@ -512,13 +547,14 @@ impl Hysteria2Outbound {
             ));
         }
 
-        *guard = Some(Hy2ConnState {
+        let generation = Arc::new(Hy2ConnState {
             _ctrl: ctrl,
             _endpoint: endpoint,
-            conn: conn.clone(),
+            conn,
             created: Instant::now(),
         });
-        Ok(conn)
+        *guard = Some(generation.clone());
+        Ok(generation)
     }
 }
 
@@ -537,8 +573,13 @@ impl Outbound for Hysteria2Outbound {
                     "QUIC UDP 不支持 dialer-proxy",
                 ));
             }
-            let mode = datagram::Mode::Hy;
-            self.hubs.open(self.get_conn().await?, mode, target)
+            let generation = self.get_conn().await?;
+            self.hubs.open(
+                generation.conn.clone(),
+                datagram::Mode::Hy,
+                target,
+                Some(generation),
+            )
         })
     }
 
@@ -550,11 +591,11 @@ impl Outbound for Hysteria2Outbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let conn = self.get_conn().await?;
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("hy2 bi: {e}")))?;
+            let generation = self.get_conn().await?;
+            let (mut send, mut recv) =
+                generation.conn.open_bi().await.map_err(|e| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, format!("hy2 bi: {e}"))
+                })?;
             let addr_str = target.to_string();
             let ab = addr_str.as_bytes();
             let mut req = Vec::with_capacity(16 + ab.len());
@@ -566,32 +607,12 @@ impl Outbound for Hysteria2Outbound {
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
 
-            // Read TCPResponse: status(1) + varint msg_len + msg + varint pad_len + pad
-            let mut status = [0u8; 1];
-            recv.read_exact(&mut status)
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-            let msg_len = read_quic_varint(&mut recv).await? as usize;
-            let mut msg = vec![0u8; msg_len.min(1024)];
-            if msg_len > 0 {
-                recv.read_exact(&mut msg)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-            }
-            let pad_len = read_quic_varint(&mut recv).await? as usize;
-            if pad_len > 0 && pad_len <= 4096 {
-                let mut pad = vec![0u8; pad_len];
-                recv.read_exact(&mut pad)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-            }
-            if status[0] != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("hy2 err: {}", String::from_utf8_lossy(&msg)),
-                ));
-            }
-            Ok(Box::new(QuicBiStream { send, recv }) as BoxStream)
+            read_hy2_tcp_response(&mut recv).await?;
+            Ok(Box::new(QuicBiStream {
+                send,
+                recv,
+                _hy2: Some(generation),
+            }) as BoxStream)
         })
     }
 }
@@ -682,7 +703,7 @@ impl Outbound for TuicOutbound {
                     ))
                 }
             };
-            self.hubs.open(self.get_conn().await?, mode, target)
+            self.hubs.open(self.get_conn().await?, mode, target, None)
         })
     }
 
@@ -726,7 +747,11 @@ impl Outbound for TuicOutbound {
             send.write_all(&hdr)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-            Ok(Box::new(QuicBiStream { send, recv }) as BoxStream)
+            Ok(Box::new(QuicBiStream {
+                send,
+                recv,
+                _hy2: None,
+            }) as BoxStream)
         })
     }
 }
@@ -734,6 +759,67 @@ impl Outbound for TuicOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_hy2_obfs_is_rejected_at_construction() {
+        let node = Node {
+            kind: "hysteria2".into(),
+            obfs: Some("salamander".into()),
+            ..Node::default()
+        };
+        let ctx = DialContext {
+            upstream_dns: "127.0.0.1:53".parse().unwrap(),
+            family: String::new(),
+            pinned_sha256: None,
+            skip_verify: false,
+            relay: None,
+        };
+        assert!(Hysteria2Outbound::new(node, ctx).is_err());
+    }
+
+    #[tokio::test]
+    async fn hy2_response_limits_and_stream_boundary() {
+        for (msg, pad) in [(0u64, 0u64), (1024, 4096)] {
+            let mut frame = vec![0];
+            encode_quic_varint(&mut frame, msg);
+            frame.resize(frame.len() + msg as usize, b'a');
+            encode_quic_varint(&mut frame, pad);
+            frame.resize(frame.len() + pad as usize, 0);
+            frame.extend(b"application");
+            let mut input = frame.as_slice();
+            read_hy2_tcp_response(&mut input).await.unwrap();
+            assert_eq!(input, b"application");
+        }
+        for n in [1025u64, 4097, 1u64 << 35] {
+            let mut frame = vec![0];
+            encode_quic_varint(&mut frame, n);
+            assert_eq!(
+                read_hy2_tcp_response(&mut frame.as_slice())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut pad = vec![0, 0];
+            if n > 4096 {
+                encode_quic_varint(&mut pad, n);
+                assert_eq!(
+                    read_hy2_tcp_response(&mut pad.as_slice())
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+        }
+        assert_eq!(
+            read_hy2_tcp_response(&mut [0u8, 0, 2, 1].as_slice())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn hy2_auth_frame_uses_qpack_post_index_20() {

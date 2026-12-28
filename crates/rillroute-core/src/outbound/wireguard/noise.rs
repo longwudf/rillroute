@@ -60,17 +60,20 @@ fn stamp(now: Duration, last: &mut Duration) -> [u8; 12] {
     r[8..].copy_from_slice(&last.subsec_nanos().to_be_bytes());
     r
 }
+#[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Identity {
     pub sk: StaticSecret,
     pub peer: Key,
     pub psk: Key,
     pub reserved: [u8; 3],
 }
+#[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Pending {
     eph: StaticSecret,
     ck: Key,
     h: Key,
     pub packet: Vec<u8>,
+    #[zeroize(skip)]
     pub since: Instant,
 }
 impl Identity {
@@ -189,13 +192,16 @@ impl Replay {
         true
     }
 }
+#[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Session {
     tx: Key,
     rx: Key,
     local: [u8; 4],
     remote: [u8; 4],
     seq: u64,
+    #[zeroize(skip)]
     replay: Replay,
+    #[zeroize(skip)]
     since: Instant,
     reserved: [u8; 3],
 }
@@ -232,6 +238,14 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_secrets_have_drop_guards() {
+        fn protected<T: zeroize::ZeroizeOnDrop>() {}
+        protected::<Identity>();
+        protected::<Pending>();
+        protected::<Session>();
+        protected::<super::super::Options>();
+    }
     #[test]
     fn vector_cookie_and_clock() {
         let k = hash(b"mac1----", &(0..32).collect::<Vec<_>>());

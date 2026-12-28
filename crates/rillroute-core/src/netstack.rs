@@ -250,9 +250,23 @@ impl Stack {
         if input.is_some() {
             self.dev.input = input
         }
+        let had_input = self.dev.input.is_some();
         iface.poll(now, &mut self.dev, set);
+        let consumed_input = had_input && self.dev.input.is_none();
         entries.retain_mut(|e| {
             let s = set.get_mut::<tcp::Socket>(e.h);
+            // TUN listeners exist for one observed SYN. smoltcp matches a
+            // listener by local endpoint, not by its expected peer. Never let
+            // a stale listener claim another flow, even during SYN processing.
+            if (consumed_input && s.is_listening())
+                || s.remote_endpoint()
+                    .is_some_and(|peer| peer != e.remote.into())
+            {
+                s.abort();
+                e.expired.notify_one();
+                set.remove(e.h);
+                return false;
+            }
             if e.last.elapsed()
                 >= Duration::from_secs(
                     if s.is_listening()
@@ -363,7 +377,17 @@ impl Stream {
         {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let p = f(i.set.get_mut(self.h));
+        let remote = i.entries.iter().find(|e| e.h == self.h).unwrap().remote;
+        let socket = i.set.get_mut::<tcp::Socket>(self.h);
+        if socket
+            .remote_endpoint()
+            .is_some_and(|peer| peer != remote.into())
+        {
+            socket.abort();
+            self.sockets.notify.notify_one();
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        let p = f(socket);
         if p.is_ready() {
             i.entries.iter_mut().find(|e| e.h == self.h).unwrap().last = Instant::now();
             self.sockets.notify.notify_one()
@@ -458,6 +482,35 @@ impl AsyncWrite for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn tun_listener_never_claims_a_different_peer() {
+        let local: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let wrong: SocketAddr = "10.0.0.2:12345".parse().unwrap();
+        let actual: SocketAddr = "10.0.0.3:12346".parse().unwrap();
+        let budget = Budget::new(64);
+        let mut server = Stack::new([local.ip()].into_iter(), 1500, budget.clone(), false);
+        let mut client = Stack::new([actual.ip()].into_iter(), 1500, Budget::new(64), false);
+        let stale = server.sockets.add(local, wrong, true).unwrap();
+        let client_stream = client.sockets.add(actual, local, false).unwrap();
+        client.poll(None);
+        let syn = client.pop().expect("SYN");
+        server.poll(Some(syn.clone()));
+        // The wrong acceptor is removed synchronously instead of forwarding a
+        // connection attributed to the other client. Its slot is reclaimed.
+        assert!(stale.ready().await.is_err());
+        assert_eq!(budget.slots.available_permits(), 32);
+        while server.pop().is_some() {}
+        let expected = server.sockets.add(local, actual, true).unwrap();
+        server.poll(Some(syn));
+        let syn_ack = server.pop().expect("SYN ACK");
+        client.poll(Some(syn_ack));
+        while let Some(packet) = client.pop() {
+            server.poll(Some(packet));
+        }
+        expected.ready().await.unwrap();
+        client_stream.ready().await.unwrap();
+    }
+
     #[test]
     fn memory_caps() {
         for (s, n, w) in [(64, 32, 16384), (160, 96, 32768), (256, 192, 65536)] {

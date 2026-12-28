@@ -52,6 +52,7 @@ hkdf = "0.12"
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 blake2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
 rand = "0.8"
 base64 = "0.22"
 hex = "0.4"

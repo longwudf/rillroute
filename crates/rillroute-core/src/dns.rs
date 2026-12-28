@@ -1,5 +1,5 @@
 use crate::config::{DnsConfig, RunMode};
-use crate::netutil::{dial_tcp_resolved, skip_dns_name};
+use crate::netutil::{dial_tcp_resolved, recv_dns_udp, skip_dns_name};
 use crate::rules::{is_private_domain, match_wildcard, RuleEngine};
 use crate::transport::wrap_tls;
 use std::collections::{HashMap, VecDeque};
@@ -450,7 +450,7 @@ impl DnsServerState {
             .host_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no doh host"))?;
         let port = u.port().unwrap_or(443);
-        let path = u.path();
+        let path = &u[url::Position::BeforePath..url::Position::AfterQuery];
         let (tcp, _) = dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
         let mut tls = wrap_tls(Box::new(tcp), host, &["http/1.1".to_string()], None, false).await?;
         let http_req = format!(
@@ -461,19 +461,7 @@ impl DnsServerState {
         tls.write_all(req).await?;
         tls.flush().await?;
 
-        let mut buf = Vec::with_capacity(1024);
-        tokio::time::timeout(Duration::from_secs(4), tls.read_to_end(&mut buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh timeout"))??;
-        let pos = buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad doh resp"))?;
-        let hdr = std::str::from_utf8(&buf[..pos]).unwrap_or("");
-        if !hdr.starts_with("HTTP/1.1 200") && !hdr.starts_with("HTTP/1.0 200") {
-            return Err(io::Error::other("doh non-200"));
-        }
-        Ok(buf[pos + 4..].to_vec())
+        read_doh_response(tls).await
     }
 
     async fn forward_udp_tcp(&self, server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
@@ -485,9 +473,10 @@ impl DnsServerState {
         let sock = UdpSocket::bind(bind).await?;
         sock.send_to(req, server).await?;
         let mut buf = vec![0u8; 4096];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns udp timeout"))??;
+        let id = req.get(..2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing DNS transaction ID")
+        })?;
+        let n = recv_dns_udp(&sock, server, u16::from_be_bytes([id[0], id[1]]), &mut buf).await?;
         buf.truncate(n);
         // Check TC (truncated) bit; retry over TCP if set
         if buf.len() >= 12 && (buf[2] & 0x02) != 0 {
@@ -498,6 +487,53 @@ impl DnsServerState {
         }
         Ok(buf)
     }
+}
+
+async fn read_doh_response(reader: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    const LIMIT: usize = 64 * 1024;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DoH response");
+    let mut buf = Vec::with_capacity(1024);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        reader.take((LIMIT + 1) as u64).read_to_end(&mut buf),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh timeout"))??;
+    if buf.len() > LIMIT {
+        return Err(invalid());
+    }
+    let pos = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(invalid)?;
+    let mut lines = std::str::from_utf8(&buf[..pos])
+        .map_err(|_| invalid())?
+        .split("\r\n");
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+        return Err(invalid());
+    }
+    let body = &buf[pos + 4..];
+    let mut length = None;
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        let key = http::HeaderName::from_bytes(key.as_bytes()).map_err(|_| invalid())?;
+        if key == http::header::TRANSFER_ENCODING {
+            // The wire framing is not a DNS packet; fail closed and let the caller try its fallback.
+            return Err(invalid());
+        }
+        if key == http::header::CONTENT_LENGTH
+            && length
+                .replace(value.trim().parse::<usize>().map_err(|_| invalid())?)
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if body.len() < 12 || length.is_some_and(|n| n != body.len()) {
+        return Err(invalid());
+    }
+    Ok(body.to_vec())
 }
 
 async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
@@ -518,7 +554,15 @@ async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> 
         ));
     }
     let mut ans = vec![0u8; len];
-    s.read_exact(&mut ans).await?;
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut ans))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp body timeout"))??;
+    if req.get(..2) != ans.get(..2) || ans[2] & 0x80 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DNS TCP reply",
+        ));
+    }
     Ok(ans)
 }
 
@@ -663,8 +707,9 @@ fn parse_qname(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
             return Some((name, pos + 1));
         }
         if (len & 0xc0) != 0 {
-            let next = skip_dns_name(buf, pos).ok()?;
-            return Some((name, next));
+            // This parser handles the first client question only. Never route
+            // using just the prefix of a compressed or reserved-label name.
+            return None;
         }
         pos += 1;
         if pos + len > buf.len() {
@@ -721,6 +766,90 @@ fn build_aaaa_resp(req_q: &[u8], ip: Ipv6Addr, ttl: u32) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
+
+    #[test]
+    fn question_never_uses_a_partial_compressed_name() {
+        assert_eq!(
+            parse_qname(b"\x03one\x03two\0", 0),
+            Some(("one.two".into(), 9))
+        );
+        assert!(parse_qname(b"\x03one\xc0\0", 0).is_none());
+        assert!(parse_qname(b"\xc0", 0).is_none());
+        assert!(parse_qname(b"\x40", 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn doh_response_framing_and_size_limit() {
+        let mut good = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n".to_vec();
+        good.extend_from_slice(&[0; 12]);
+        assert_eq!(read_doh_response(good.as_slice()).await.unwrap(), [0; 12]);
+        for header in [
+            "HTTP/1.1 2000 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+        ] {
+            let mut raw = header.as_bytes().to_vec();
+            raw.extend_from_slice(&[0; 12]);
+            assert_eq!(
+                read_doh_response(raw.as_slice()).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let mut large = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        large.resize(64 * 1024 + 1, 0);
+        assert_eq!(
+            read_doh_response(large.as_slice())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_body_cannot_stall_after_length() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut q = [0; 14];
+            peer.read_exact(&mut q).await.unwrap();
+            peer.write_all(&12u16.to_be_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(Duration::from_secs(6), forward_tcp_dns(addr, &[0; 12]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        peer.abort();
+        assert_eq!(result.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn forwarded_udp_accepts_only_expected_sender_and_id() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let cfg = AppConfig::default();
+        let state = DnsServerState::new(
+            addr,
+            cfg.dns.clone(),
+            Arc::new(RuleEngine::compile(&cfg, HashMap::new())),
+        );
+        let query = *b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+        let correct = build_a_resp(&query, Ipv4Addr::new(192, 0, 2, 7), 60);
+        let reply = async {
+            let mut buf = [0; 512];
+            let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+            let mut unrelated = build_a_resp(&query, Ipv4Addr::new(192, 0, 2, 8), 60);
+            other.send_to(&unrelated, peer).await.unwrap();
+            unrelated[0] ^= 1;
+            server.send_to(&unrelated, peer).await.unwrap();
+            server.send_to(&correct, peer).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(state.forward_udp_tcp(addr, &query), reply);
+        assert_eq!(result.unwrap(), correct);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn pause_uses_real_dns_and_preserves_previous_mappings() {

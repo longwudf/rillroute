@@ -91,9 +91,7 @@ pub async fn run_mixed_server(
             result = listener.accept() => result?,
         };
         let mixed_cfg = state.current.read().unwrap().config.mixed.clone();
-        if !mixed_cfg.enabled
-            || (!mixed_cfg.allow_lan && peer.ip().to_string() != mixed_cfg.allowed_client)
-        {
+        if !mixed_cfg.enabled || !mixed_peer_allowed(&mixed_cfg, peer.ip()) {
             continue;
         }
         let st = state.clone();
@@ -113,6 +111,16 @@ pub async fn run_mixed_server(
             }
         });
     }
+}
+
+fn mixed_peer_allowed(cfg: &MixedConfig, peer: IpAddr) -> bool {
+    let ip = peer.to_canonical();
+    cfg.allow_lan
+        || ip.is_loopback()
+        || cfg
+            .allowed_client
+            .parse::<IpAddr>()
+            .is_ok_and(|a| a.to_canonical() == ip)
 }
 
 fn verify_mixed_auth(cfg: &MixedConfig, user: &str, pass: &str) -> bool {
@@ -137,7 +145,8 @@ async fn handle_mixed_conn(
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let mut first = [0u8; 1];
-    tokio::time::timeout(Duration::from_secs(6), client.read_exact(&mut first))
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    tokio::time::timeout_at(deadline, client.read_exact(&mut first))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed peek timeout"))??;
 
@@ -145,9 +154,9 @@ async fn handle_mixed_conn(
         return Ok(());
     }
     if first[0] == 0x05 {
-        handle_socks5(client, peer, state, mixed_cfg).await
+        handle_socks5(client, peer, state, mixed_cfg, deadline).await
     } else {
-        handle_http_proxy(client, first[0], peer, state, mixed_cfg).await
+        handle_http_proxy(client, first[0], peer, state, mixed_cfg, deadline).await
     }
 }
 
@@ -156,7 +165,45 @@ async fn handle_socks5(
     peer: SocketAddr,
     state: Arc<State>,
     cfg: MixedConfig,
+    deadline: tokio::time::Instant,
 ) -> io::Result<()> {
+    let udp = cfg!(feature = "udp") && state.current.read().unwrap().config.udp;
+    let Some((associate, target)) = socks_handshake(&mut client, &cfg, udp, deadline).await? else {
+        return Ok(());
+    };
+    if associate {
+        #[cfg(feature = "udp")]
+        return crate::udp::associate(client, peer, state, target.port()).await;
+        #[cfg(not(feature = "udp"))]
+        return Ok(());
+    }
+
+    if let Some(ip) = target.ip() {
+        if !is_public_ip(ip) {
+            let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            return Ok(());
+        }
+    }
+
+    let route = FlowRoute::mixed(&state, target, peer);
+    forward_tcp(client, state, route, Protocol::Socks).await
+}
+
+// Bound the entire negotiation, not the established TCP relay or UDP association.
+async fn socks_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    cfg: &MixedConfig,
+    udp: bool,
+    deadline: tokio::time::Instant,
+) -> io::Result<Option<(bool, TargetAddr)>> {
+    tokio::time::timeout_at(deadline, socks_request(client, cfg, udp)).await?
+}
+
+async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    cfg: &MixedConfig,
+    udp: bool,
+) -> io::Result<Option<(bool, TargetAddr)>> {
     let mut n_m = [0u8; 1];
     client.read_exact(&mut n_m).await?;
     let mut methods = vec![0u8; n_m[0] as usize];
@@ -165,39 +212,41 @@ async fn handle_socks5(
     if cfg.require_auth {
         if !methods.contains(&2) {
             let _ = client.write_all(&[5, 0xff]).await;
-            return Ok(());
+            return Ok(None);
         }
         client.write_all(&[5, 2]).await?;
         let mut vh = [0u8; 2];
         client.read_exact(&mut vh).await?;
+        if vh[0] != 1 || vh[1] == 0 {
+            client.write_all(&[1, 1]).await?;
+            return Ok(None);
+        }
         let mut ub = vec![0u8; vh[1] as usize];
         client.read_exact(&mut ub).await?;
         let mut pl = [0u8; 1];
         client.read_exact(&mut pl).await?;
         let mut pb = vec![0u8; pl[0] as usize];
         client.read_exact(&mut pb).await?;
-        if !verify_mixed_auth(
-            &cfg,
-            std::str::from_utf8(&ub).unwrap_or(""),
-            std::str::from_utf8(&pb).unwrap_or(""),
-        ) {
+        if pb.is_empty()
+            || !matches!((std::str::from_utf8(&ub), std::str::from_utf8(&pb)), (Ok(u),Ok(p)) if verify_mixed_auth(cfg,u,p))
+        {
             let _ = client.write_all(&[1, 1]).await;
-            return Ok(());
+            return Ok(None);
         }
         client.write_all(&[1, 0]).await?;
-    } else {
+    } else if methods.contains(&0) {
         client.write_all(&[5, 0]).await?;
+    } else {
+        client.write_all(&[5, 0xff]).await?;
+        return Ok(None);
     }
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
-    #[cfg(feature = "udp")]
-    if req[0] == 5 && req[1] == 3 && req[2] == 0 && state.current.read().unwrap().config.udp {
-        return crate::udp::associate(client, peer, state, req[3]).await;
-    }
-    if req[0] != 5 || req[1] != 1 {
+    let associate = req[1] == 3 && udp;
+    if req[0] != 5 || req[2] != 0 || (req[1] != 1 && !associate) {
         let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        return Ok(());
+        return Ok(None);
     }
     let target = match req[3] {
         1 => {
@@ -214,7 +263,19 @@ async fn handle_socks5(
             client.read_exact(&mut hb).await?;
             let mut pb = [0u8; 2];
             client.read_exact(&mut pb).await?;
-            let host = String::from_utf8_lossy(&hb).to_ascii_lowercase();
+            let Ok(host) = std::str::from_utf8(&hb) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid SOCKS hostname",
+                ));
+            };
+            if host.is_empty() || host.bytes().any(|b| b.is_ascii_control()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid SOCKS hostname",
+                ));
+            }
+            let host = host.to_ascii_lowercase();
             TargetAddr::Domain(host, u16::from_be_bytes(pb))
         }
         4 => {
@@ -228,19 +289,28 @@ async fn handle_socks5(
         }
         _ => {
             let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Ok(());
+            return Ok(None);
         }
     };
 
-    if let Some(ip) = target.ip() {
-        if !is_public_ip(ip) {
-            let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Ok(());
-        }
-    }
+    Ok(Some((associate, target)))
+}
 
-    let route = FlowRoute::mixed(&state, target, peer);
-    forward_tcp(client, state, route, Protocol::Socks).await
+fn http_target(u: &url::Url) -> Result<TargetAddr, u16> {
+    if u.scheme() != "http" {
+        return Err(400);
+    }
+    let port = u.port_or_known_default().ok_or(400u16)?;
+    let addr = match u.host().ok_or(400u16)? {
+        url::Host::Domain(h) if !h.is_empty() => TargetAddr::Domain(h.to_owned(), port),
+        url::Host::Ipv4(ip) => TargetAddr::Ip(SocketAddr::new(ip.into(), port)),
+        url::Host::Ipv6(ip) => TargetAddr::Ip(SocketAddr::new(ip.into(), port)),
+        _ => return Err(400),
+    };
+    if addr.ip().is_some_and(|ip| !is_public_ip(ip)) {
+        return Err(403);
+    }
+    Ok(addr)
 }
 
 async fn handle_http_proxy(
@@ -249,11 +319,12 @@ async fn handle_http_proxy(
     peer: SocketAddr,
     state: Arc<State>,
     cfg: MixedConfig,
+    deadline: tokio::time::Instant,
 ) -> io::Result<()> {
     let mut raw = vec![first_byte];
     let mut tmp = [0u8; 1024];
     let hdr_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(6), client.read(&mut tmp))
+        let n = tokio::time::timeout_at(deadline, client.read(&mut tmp))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http hdr timeout"))??;
         if n == 0 {
@@ -320,9 +391,11 @@ async fn handle_http_proxy(
         let client = PrefixedStream::new(client, raw[hdr_end..].to_vec());
         forward_tcp(client, state, route, Protocol::Connect).await?;
     } else if let Ok(u) = url::Url::parse(uri) {
-        let host = u.host_str().unwrap_or("").to_string();
-        let port = u.port().unwrap_or(80);
-        let target = TargetAddr::Domain(host, port);
+        let target = match http_target(&u) {
+            Ok(target) => target,
+            Err(403) => return client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await,
+            Err(_) => return client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await,
+        };
         // Rewrite request line to origin form and strip Proxy-* headers
         let path_q = if let Some(q) = u.query() {
             format!("{}?{q}", u.path())
@@ -344,6 +417,8 @@ async fn handle_http_proxy(
         request.extend_from_slice(&raw[hdr_end..]);
         let route = FlowRoute::mixed(&state, target, peer);
         forward_tcp(client, state, route, Protocol::Http(request)).await?;
+    } else {
+        return client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
     }
     Ok(())
 }
@@ -586,6 +661,7 @@ where
     };
     // Resolve and subscribe synchronously on the single-threaded runtime.
     // A change during a slow dial must cancel that dial as well as live relays.
+    let require_public = !route.transparent;
     let (outbound, target, id, up, down, mut close) = {
         let snap = state.current.read().unwrap();
         let (outbound, chain, rule) =
@@ -611,26 +687,27 @@ where
     }
     let _flow = FlowGuard(&state.telemetry, id);
     let transfer = async {
-        let mut remote =
-            match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-                Ok(Ok(s)) => s,
-                _ => {
-                    state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-                    let error: &[u8] = match protocol {
-                        #[cfg(any(
-                            feature = "tun",
-                            all(
-                                target_os = "linux",
-                                any(feature = "redirect", feature = "tproxy")
-                            )
-                        ))]
-                        Protocol::Redirect(_) => return Ok(()),
-                        Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
-                        _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
-                    };
-                    return client.write_all(error).await;
-                }
-            };
+        let dial = if require_public && outbound.kind() == "direct" {
+            outbound.dial_tcp_public(&target)
+        } else {
+            outbound.dial_tcp(&target)
+        };
+        let mut remote = match tokio::time::timeout(Duration::from_secs(10), dial).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
+                let error: &[u8] = match protocol {
+                    #[cfg(any(
+                        feature = "tun",
+                        all(target_os = "linux", any(feature = "redirect", feature = "tproxy"))
+                    ))]
+                    Protocol::Redirect(_) => return Ok(()),
+                    Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
+                    _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                };
+                return client.write_all(error).await;
+            }
+        };
         match protocol {
             #[cfg(any(
                 feature = "tun",
@@ -643,7 +720,10 @@ where
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?
             }
-            Protocol::Http(request) => remote.write_all(&request).await?,
+            Protocol::Http(request) => {
+                remote.write_all(&request).await?;
+                remote.flush().await?;
+            }
         }
         state.telemetry.mark_connected(id);
         let (mut cr, mut cw) = tokio::io::split(client);
@@ -681,12 +761,8 @@ where
             return Ok(());
         }
         w.write_all(&buf[..n]).await?;
-        // A buffered outer TLS writer can accept a complete record while the
-        // underlying transport is backpressured. Drain it before awaiting input.
-        #[cfg(any(feature = "reality", feature = "vision"))]
-        if is_up {
-            w.flush().await?;
-        }
+        // Drain final records in either direction, including buffered WS frames.
+        w.flush().await?;
         flow_counter.fetch_add(n as u64, Ordering::Relaxed);
         if let Some(ref st) = state_opt {
             if is_up {
@@ -697,5 +773,72 @@ where
                     .fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn restricted_peers_match_canonical_addresses() {
+        let cfg = MixedConfig {
+            allow_lan: false,
+            allowed_client: "192.0.2.8".into(),
+            ..Default::default()
+        };
+        for addr in ["::1", "::ffff:127.0.0.1", "::ffff:192.0.2.8"] {
+            assert!(mixed_peer_allowed(&cfg, addr.parse().unwrap()));
+        }
+        assert!(!mixed_peer_allowed(&cfg, "192.0.2.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn http_targets_enforce_public_literals_and_http_scheme() {
+        let target = |s: &str| http_target(&url::Url::parse(s).unwrap());
+        assert_eq!(
+            target("http://[2606:4700:4700::1111]:8080/")
+                .unwrap()
+                .port(),
+            8080
+        );
+        assert!(target("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(target("https://example.org/").is_err());
+        assert!(target("file:///path").is_err());
+    }
+
+    #[tokio::test]
+    async fn short_deadline_bounds_an_incomplete_handshake() {
+        let (_peer, mut stream) = tokio::io::duplex(32);
+        let now = tokio::time::Instant::now();
+        let error = socks_handshake(
+            &mut stream,
+            &MixedConfig::default(),
+            false,
+            now + Duration::from_millis(15),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+    #[tokio::test]
+    async fn socks_auth_version_and_domain_validation() {
+        let cfg = MixedConfig {
+            require_auth: true,
+            ..Default::default()
+        };
+        let (mut a, mut b) = tokio::io::duplex(128);
+        a.write_all(&[1, 2, 2, 1]).await.unwrap();
+        assert!(socks_request(&mut b, &cfg, false).await.unwrap().is_none());
+        let mut response = [0; 4];
+        a.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, [5, 2, 1, 1]);
+        let (mut a, mut b) = tokio::io::duplex(128);
+        a.write_all(&[1, 0, 5, 1, 0, 3, 3, b'x', 13, b'y', 0, 80])
+            .await
+            .unwrap();
+        assert!(socks_request(&mut b, &MixedConfig::default(), false)
+            .await
+            .is_err());
     }
 }

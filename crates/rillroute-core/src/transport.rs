@@ -33,6 +33,7 @@ pub async fn wrap_tls(
 
 /// Lightweight RFC 6455 WebSocket client stream over any AsyncStream.
 pub struct WsStream {
+    write_pending: BytesMut,
     inner: BoxStream,
     read_buf: BytesMut,
     pending_plain: BytesMut,
@@ -92,7 +93,8 @@ impl WsStream {
         let header_str = std::str::from_utf8(&resp_buf[..header_end])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid WS headers"))?;
         let first_line = header_str.lines().next().unwrap_or("");
-        if !first_line.contains(" 101 ") {
+        let mut status = first_line.split_ascii_whitespace();
+        if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("WS upgrade rejected: {first_line}"),
@@ -102,15 +104,42 @@ impl WsStream {
         let mut sha = Sha1::new();
         sha.update(ws_key.as_bytes());
         sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let _expected_accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+        let expected_accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+        let mut accept = header_str.lines().skip(1).filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("Sec-WebSocket-Accept")
+                .then_some(value.trim_matches([' ', '\t']))
+        });
+        if accept.next() != Some(expected_accept.as_str()) || accept.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WS accept header",
+            ));
+        }
 
         let leftover = resp_buf.split_off(header_end);
         Ok(Self {
             inner: stream,
             read_buf: leftover,
+            write_pending: BytesMut::new(),
             pending_plain: BytesMut::new(),
             eof: false,
         })
+    }
+
+    fn poll_drain_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.write_pending.is_empty() {
+            let n =
+                std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_pending))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "WS write zero",
+                )));
+            }
+            self.write_pending.advance(n);
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn decode_frames(&mut self) -> io::Result<()> {
@@ -122,13 +151,13 @@ impl WsStream {
             let b1 = self.read_buf[1];
             let opcode = b0 & 0x0f;
             let masked = (b1 & 0x80) != 0;
-            let mut len = (b1 & 0x7f) as usize;
+            let mut len = u64::from(b1 & 0x7f);
             let mut hdr_len = 2usize;
             if len == 126 {
                 if self.read_buf.len() < 4 {
                     return Ok(());
                 }
-                len = u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize;
+                len = u64::from(u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]));
                 hdr_len = 4;
             } else if len == 127 {
                 if self.read_buf.len() < 10 {
@@ -136,7 +165,7 @@ impl WsStream {
                 }
                 let mut l8 = [0u8; 8];
                 l8.copy_from_slice(&self.read_buf[2..10]);
-                len = u64::from_be_bytes(l8) as usize;
+                len = u64::from_be_bytes(l8);
                 hdr_len = 10;
             }
             if len > 4 * 1024 * 1024 {
@@ -145,6 +174,7 @@ impl WsStream {
                     "WS frame too large",
                 ));
             }
+            let len = len as usize; // fits even on 32-bit after the wire-length check
             let mask_offset = hdr_len;
             if masked {
                 hdr_len += 4;
@@ -188,6 +218,9 @@ impl AsyncRead for WsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // Read must not poll the underlying write half: when split into independent
+        // tasks it would replace the writer's pending Waker. All call sites flush
+        // after writes, and shutdown also drains the pending frame.
         loop {
             if !self.pending_plain.is_empty() {
                 let n = self.pending_plain.len().min(buf.remaining());
@@ -230,51 +263,38 @@ impl AsyncWrite for WsStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        std::task::ready!(self.poll_drain_frame(cx))?;
         let chunk = &buf[..buf.len().min(16384)];
-        let mut frame = Vec::with_capacity(chunk.len() + 14);
-        frame.push(0x82); // FIN + Binary
+        let mut frame = BytesMut::with_capacity(chunk.len() + 14);
+        frame.put_u8(0x82); // FIN + Binary
         if chunk.len() < 126 {
-            frame.push(0x80 | (chunk.len() as u8));
+            frame.put_u8(0x80 | (chunk.len() as u8));
         } else {
-            frame.push(0x80 | 126);
+            frame.put_u8(0x80 | 126);
             frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
         }
         let mut mask = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut mask);
         frame.extend_from_slice(&mask);
         for (i, &b) in chunk.iter().enumerate() {
-            frame.push(b ^ mask[i & 3]);
+            frame.put_u8(b ^ mask[i & 3]);
         }
-        // Write entire frame atomically using a small loop via poll_write
-        let mut written = 0;
-        while written < frame.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &frame[written..]) {
-                Poll::Pending if written == 0 => return Poll::Pending,
-                Poll::Pending => {
-                    // Partial frame write: continue polling until complete or fail
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "partial ws write",
-                    )));
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "ws write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => written += n,
-            }
+        self.write_pending = frame;
+        // Own the entire masked frame before acknowledging input. A short write
+        // or Pending never rebuilds the mask or replays its prefix.
+        if let Poll::Ready(Err(e)) = self.poll_drain_frame(cx) {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(chunk.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drain_frame(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drain_frame(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -347,42 +367,47 @@ impl H2Stream {
             grpc_plain: BytesMut::new(),
         })
     }
+}
 
-    fn decode_grpc(&mut self) {
-        while self.read_buf.len() >= 5 {
-            let msg_len = u32::from_be_bytes([
-                self.read_buf[1],
-                self.read_buf[2],
-                self.read_buf[3],
-                self.read_buf[4],
-            ]) as usize;
-            if self.read_buf.len() < 5 + msg_len {
-                break;
-            }
-            self.read_buf.advance(5);
-            let msg = self.read_buf.split_to(msg_len);
-            // Unwrap protobuf field 1 (tag 0x0a + varint len) used by V2Ray/Xray gRPC
-            if !msg.is_empty() && msg[0] == 0x0a {
-                let mut idx = 1usize;
-                let mut shift = 0u32;
-                let mut plen = 0usize;
-                while idx < msg.len() {
-                    let b = msg[idx];
-                    idx += 1;
-                    plen |= ((b & 0x7f) as usize) << shift;
-                    if (b & 0x80) == 0 {
-                        break;
-                    }
-                    shift += 7;
+// Decode complete gRPC frames only. Protobuf lengths are wire u64 values;
+// never shift a native usize by an unvalidated peer-controlled amount.
+fn decode_grpc(read: &mut BytesMut, plain: &mut BytesMut) -> io::Result<()> {
+    while read.len() >= 5 {
+        let len = u32::from_be_bytes(read[1..5].try_into().unwrap()) as usize;
+        if len > 4 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gRPC message too large",
+            ));
+        }
+        if len > read.len() - 5 {
+            break;
+        }
+        read.advance(5);
+        let msg = read.split_to(len);
+        if let Some(rest) = msg.strip_prefix(&[0x0a]) {
+            let invalid =
+                || io::Error::new(io::ErrorKind::InvalidData, "invalid gRPC field length");
+            let mut size = 0u64;
+            let mut it = rest.iter();
+            for shift in (0..=63).step_by(7) {
+                let b = *it.next().ok_or_else(invalid)?;
+                if shift == 63 && b > 1 {
+                    return Err(invalid());
                 }
-                if idx + plen <= msg.len() {
-                    self.grpc_plain.extend_from_slice(&msg[idx..idx + plen]);
-                    continue;
+                size |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    let n = usize::try_from(size).map_err(|_| invalid())?;
+                    plain.extend_from_slice(it.as_slice().get(..n).ok_or_else(invalid)?);
+                    break;
                 }
             }
-            self.grpc_plain.extend_from_slice(&msg);
+        } else {
+            // Preserve compatibility with the existing unwrapped payload form.
+            plain.extend_from_slice(&msg);
         }
     }
+    Ok(())
 }
 
 impl AsyncRead for H2Stream {
@@ -393,7 +418,8 @@ impl AsyncRead for H2Stream {
     ) -> Poll<io::Result<()>> {
         loop {
             if self.grpc_mode {
-                self.decode_grpc();
+                let this = &mut *self;
+                decode_grpc(&mut this.read_buf, &mut this.grpc_plain)?;
                 if !self.grpc_plain.is_empty() {
                     let n = self.grpc_plain.len().min(buf.remaining());
                     buf.put_slice(&self.grpc_plain.split_to(n));
@@ -407,6 +433,12 @@ impl AsyncRead for H2Stream {
 
             match self.recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) if self.grpc_mode && !self.read_buf.is_empty() => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete gRPC frame",
+                    )));
+                }
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(io::Error::other(e.to_string())))
@@ -429,6 +461,9 @@ impl AsyncWrite for H2Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        // Keep an individual protobuf message comfortably inside our RX limit,
+        // even when a caller offers a multi-megabyte slice in one write.
+        let buf = &buf[..buf.len().min(16 * 1024)];
         let payload = if self.grpc_mode {
             // Wrap in gRPC 5-byte header + protobuf field 1 (0x0a + varint len + data)
             let mut pb = BytesMut::with_capacity(buf.len() + 16);
@@ -677,3 +712,167 @@ impl AsyncWrite for ObfsHttpStream {
 }
 
 pub fn _unused_arc_check(_: Arc<()>) {}
+
+#[cfg(test)]
+mod audit_transport_tests {
+    use super::*;
+    use tokio::io::DuplexStream;
+
+    fn accepted(key: &str) -> String {
+        let mut sha = Sha1::new();
+        sha.update(key.as_bytes());
+        sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        base64::engine::general_purpose::STANDARD.encode(sha.finalize())
+    }
+
+    async fn handshake(peer: &mut DuplexStream, good: bool) {
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(peer.read_u8().await.unwrap());
+        }
+        let req = std::str::from_utf8(&header).unwrap();
+        let key = req
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let accept = if good {
+            accepted(key)
+        } else {
+            String::from("mismatch")
+        };
+        let resp = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        peer.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_and_partial_write_preserve_frame() {
+        // 9 bytes of transport capacity forces multiple partial writes and wakeups.
+        let (io, mut peer) = tokio::io::duplex(9);
+        let server = tokio::spawn(async move {
+            handshake(&mut peer, true).await;
+            for size in [301usize, 78] {
+                assert_eq!(peer.read_u8().await.unwrap(), 0x82);
+                let len = peer.read_u8().await.unwrap();
+                assert_ne!(len & 0x80, 0);
+                let len = if len & 127 == 126 {
+                    usize::from(peer.read_u16().await.unwrap())
+                } else {
+                    usize::from(len & 127)
+                };
+                assert_eq!(len, size);
+                let mut mask = [0; 4];
+                peer.read_exact(&mut mask).await.unwrap();
+                let mut data = vec![0; size];
+                peer.read_exact(&mut data).await.unwrap();
+                assert!(data
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| (b ^ mask[i % 4]) == size as u8));
+            }
+        });
+        let mut ws = WsStream::connect(Box::new(io), "test.invalid", "/", &HashMap::new())
+            .await
+            .unwrap();
+        ws.write_all(&[301u16 as u8; 301]).await.unwrap();
+        ws.write_all(&[78u8; 78]).await.unwrap();
+        ws.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_split_reader_does_not_steal_pending_flush_waker() {
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration};
+        let (io, mut peer) = tokio::io::duplex(9);
+        let (write_ready, ready) = oneshot::channel();
+        let (flushed, done) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            handshake(&mut peer, true).await;
+            ready.await.unwrap();
+            // Give the independent reader time to park before servicing writes.
+            tokio::task::yield_now().await;
+            let mut frame = vec![0; 6 + 42];
+            peer.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame[0], 0x82);
+            assert_eq!(frame[1], 0x80 | 42);
+            assert!(frame[6..]
+                .iter()
+                .enumerate()
+                .all(|(i, b)| (b ^ frame[2 + i % 4]) == 7));
+            // Send no incoming data to wake the reader until the writer completes.
+            timeout(Duration::from_secs(2), done)
+                .await
+                .unwrap()
+                .unwrap();
+            peer.write_all(&[0x82, 1, 99]).await.unwrap();
+        });
+        let ws = WsStream::connect(Box::new(io), "test.invalid", "/", &HashMap::new())
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = tokio::io::split(ws);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&[7; 42]).await.unwrap();
+            write_ready.send(()).unwrap();
+            writer.flush().await.unwrap();
+            flushed.send(()).unwrap();
+        });
+        let read_task = tokio::spawn(async move {
+            assert_eq!(reader.read_u8().await.unwrap(), 99);
+        });
+        timeout(Duration::from_secs(4), async {
+            server.await.unwrap();
+            write_task.await.unwrap();
+            read_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_requires_matching_accept() {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let server = tokio::spawn(async move { handshake(&mut peer, false).await });
+        let res = WsStream::connect(Box::new(io), "test.invalid", "/", &HashMap::new()).await;
+        assert!(matches!(res, Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_wire_length_checked_before_native_conversion() {
+        let (io, _peer) = tokio::io::duplex(1);
+        let mut ws = WsStream {
+            inner: Box::new(io),
+            read_buf: BytesMut::from(&[0x82, 127][..]),
+            write_pending: BytesMut::new(),
+            pending_plain: BytesMut::new(),
+            eof: false,
+        };
+        ws.read_buf.put_u64(u64::from(u32::MAX) + 1);
+        assert_eq!(
+            ws.decode_frames().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn grpc_checked_field_lengths() {
+        fn parse(msg: &[u8]) -> io::Result<BytesMut> {
+            let mut read = BytesMut::new();
+            read.put_u8(0);
+            read.put_u32(msg.len() as u32);
+            read.extend_from_slice(msg);
+            let mut plain = BytesMut::new();
+            decode_grpc(&mut read, &mut plain)?;
+            Ok(plain)
+        }
+        assert_eq!(parse(&[10, 2, 42, 43]).unwrap().as_ref(), &[42, 43]);
+        assert!(parse(&[10, 0x80]).is_err());
+        assert!(parse(&[10, 2, 42]).is_err());
+        let mut overflow = vec![10];
+        overflow.extend_from_slice(&[0xff; 10]);
+        assert_eq!(
+            parse(&overflow).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

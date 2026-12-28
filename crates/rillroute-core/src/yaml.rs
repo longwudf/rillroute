@@ -106,6 +106,17 @@ impl AppConfig {
             {
                 return Err(format!("proxies[{i}] 缺少密码"));
             }
+            // A configured Hysteria2 obfuscation must not silently downgrade
+            // to ordinary QUIC. Salamander is not implemented on the wire.
+            if n.kind == "hysteria2"
+                && item
+                    .get("obfs")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            {
+                return Err(format!(
+                    "proxies[{i}] unsupported Hysteria2 obfs (including salamander)"
+                ));
+            }
             if !cfg!(feature = "quic") && matches!(&*n.kind, "tuic" | "hysteria2") {
                 return Err("需要 quic feature".into());
             }
@@ -481,4 +492,13 @@ fn tproxy_gate() {
     } else {
         assert!(cfg.unwrap().udp)
     }
+}
+
+#[test]
+fn hysteria2_obfs_is_rejected_explicitly() {
+    let input = "proxies:\n  - {name: hy, type: hysteria2, server: example.org, port: 443, password: test, obfs: salamander, obfs-password: test}\nrules: ['MATCH,DIRECT']";
+    let Err(error) = crate::Config::from_yaml(input) else {
+        panic!("unsupported obfs was accepted")
+    };
+    assert!(error.contains("unsupported Hysteria2 obfs"));
 }

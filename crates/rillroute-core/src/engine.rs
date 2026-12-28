@@ -606,7 +606,7 @@ impl EngineHandle {
         let probe = tls::ROOTS
             .scope(
                 self.0.roots.clone(),
-                crate::outbound::probe_outbound(&*out, url),
+                crate::outbound::probe_with_dns(&*out, url, Some(self.0.upstream)),
             )
             .await?;
         pm.record_latency(name, probe.millis as i64);
@@ -689,6 +689,94 @@ mod tests {
         inbound::FlowRoute,
         netutil::TargetAddr,
     };
+    // Exercise real mixed listeners and hot reload. Only the dial destination
+    // is synthetic; this test transport never resolves or opens any socket.
+    #[cfg(feature = "yaml")]
+    #[tokio::test]
+    async fn live_mixed_relays_survive_reload_and_only_changed_flow_closes() {
+        use crate::outbound::{DialFuture, Outbound};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio::net::TcpStream;
+        struct MemoryDial(tokio::sync::mpsc::UnboundedSender<DuplexStream>);
+        impl Outbound for MemoryDial {
+            fn name(&self) -> &str {
+                "DIRECT"
+            }
+            fn kind(&self) -> &str {
+                "test-memory"
+            }
+            fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> DialFuture<'a> {
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(256);
+                    self.0.send(server).expect("mock reader");
+                    Ok(Box::new(client) as crate::transport::BoxStream)
+                })
+            }
+        }
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let yaml = format!("mixed-port: {}\nrules: ['MATCH,DIRECT']", addr.port());
+        let cfg = Config::from_yaml(&yaml).unwrap();
+        let mut engine = Engine::builder(cfg.clone()).build().unwrap();
+        let (opened, mut peers) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut engine.1.proxies)
+            .unwrap()
+            .outbounds
+            .insert("DIRECT".into(), Arc::new(MemoryDial(opened)));
+        let h = engine.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut http = TcpStream::connect(addr).await.unwrap();
+            http.write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut a = peers.recv().await.unwrap();
+            let mut buf = [0; 128];
+            let l = http.read(&mut buf).await.unwrap();
+            assert!(buf[..l].starts_with(b"HTTP/1.1 200"));
+            let mut socks = TcpStream::connect(addr).await.unwrap();
+            socks.write_all(&[5, 1, 0]).await.unwrap();
+            socks.read_exact(&mut buf[..2]).await.unwrap();
+            assert_eq!(&buf[..2], &[5, 0]);
+            socks
+                .write_all(b"\x05\x01\x00\x03\x09b.example\x01\xbb")
+                .await
+                .unwrap();
+            let mut b = peers.recv().await.unwrap();
+            socks.read_exact(&mut buf[..10]).await.unwrap();
+            assert_eq!(buf[1], 0);
+            for _ in 0..100 {
+                assert_eq!(h.reload(cfg.clone()).await.unwrap(), 0);
+            }
+            a.write_all(b"a").await.unwrap();
+            assert_eq!(http.read_u8().await.unwrap(), b'a');
+            http.write_all(b"x").await.unwrap();
+            assert_eq!(a.read_u8().await.unwrap(), b'x');
+            let flows = h.telemetry().snapshot_flows();
+            assert_eq!(flows.len(), 2);
+            let row = flows.iter().find(|f| f.host == "a.example").unwrap();
+            assert_eq!(row.network, "tcp");
+            assert_eq!(row.port, 443);
+            assert!(row.up >= 1 && row.down >= 1);
+            assert_eq!(row.chains, ["DIRECT"]);
+            let changed = Config::from_yaml(
+                &yaml.replace("'MATCH,DIRECT'", "'DOMAIN,a.example,REJECT','MATCH,DIRECT'"),
+            )
+            .unwrap();
+            assert_eq!(h.reload(changed).await.unwrap(), 1);
+            assert_eq!(http.read(&mut buf).await.unwrap(), 0);
+            b.write_all(b"b").await.unwrap();
+            assert_eq!(socks.read_u8().await.unwrap(), b'b');
+            h.shutdown().await;
+            assert!(h.telemetry().snapshot_flows().is_empty());
+            assert!(!h.healthy().await);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn same_name_new_endpoint_invalidates_only_affected_chains() {
         let mut cfg = Config::default();

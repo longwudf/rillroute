@@ -41,6 +41,15 @@ pub struct Options {
     #[serde(skip)]
     pub(crate) budget: Budget,
 }
+impl Drop for Options {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key.zeroize();
+        self.pre_shared_key.zeroize();
+    }
+}
+impl zeroize::ZeroizeOnDrop for Options {}
+
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WireGuard(redacted)")
@@ -68,12 +77,12 @@ impl Options {
             base64::engine::general_purpose::STANDARD
                 .decode(s)
                 .ok()
-                .and_then(|b| b.try_into().ok())
+                .and_then(|b| zeroize::Zeroizing::new(b).as_slice().try_into().ok())
                 .ok_or_else(|| "WireGuard 密钥格式无效".into())
         };
-        let sk = key(&self.private_key)?;
+        let sk = zeroize::Zeroizing::new(key(&self.private_key)?);
         let id = Identity {
-            sk: sk.into(),
+            sk: (*sk).into(),
             peer: key(&self.public_key)?,
             psk: self
                 .pre_shared_key
@@ -83,7 +92,7 @@ impl Options {
                 .unwrap_or_default(),
             reserved: self.reserved,
         };
-        if sk == [0; 32] || !id.valid() {
+        if *sk == [0; 32] || !id.valid() {
             return Err("WireGuard 密钥无效".into());
         }
         if self.ips().next().is_none()
@@ -279,6 +288,20 @@ impl WireGuard {
         Err(io::ErrorKind::NotFound.into())
     }
 }
+fn open_tcp_socket(
+    sockets: &Sockets,
+    dst: SocketAddr,
+    mut source: impl FnMut() -> io::Result<SocketAddr>,
+) -> io::Result<netstack::Stream> {
+    // A collision of one ephemeral local port must not fail a new connection.
+    for _ in 0..32 {
+        match sockets.add(source()?, dst, false) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::AddrInUse.into())
+}
 impl Outbound for WireGuard {
     fn name(&self) -> &str {
         &self.node.name
@@ -293,7 +316,7 @@ impl Outbound for WireGuard {
         Box::pin(async move {
             let l = self.connect().await?;
             let dst = self.resolve(&l, target).await?;
-            let s = l.sockets.add(self.opts.source(dst)?, dst, false)?;
+            let s = open_tcp_socket(&l.sockets, dst, || self.opts.source(dst))?;
             s.ready().await?;
             Ok(Box::new(s) as crate::transport::BoxStream)
         })
@@ -444,6 +467,28 @@ mod tests {
         )
         .unwrap()
     }
+    #[tokio::test]
+    async fn tcp_retries_occupied_ephemeral_port() {
+        let wg = client();
+        let stack = Stack::new(wg.opts.ips(), wg.opts.mtu(), wg.opts.budget.clone(), false);
+        let dst = "10.50.1.1:443".parse().unwrap();
+        let occupied = "10.50.1.2:50000".parse().unwrap();
+        let free = "10.50.1.2:50001".parse().unwrap();
+        let _first = stack.sockets.add(occupied, dst, false).unwrap();
+        let mut candidates = [occupied, free].into_iter();
+        let _second =
+            open_tcp_socket(&stack.sockets, dst, || Ok(candidates.next().unwrap())).unwrap();
+        assert!(candidates.next().is_none());
+        let mut attempts = 0;
+        let err = open_tcp_socket(&stack.sockets, dst, || {
+            attempts += 1;
+            Ok(occupied)
+        })
+        .err()
+        .unwrap();
+        assert_eq!((err.kind(), attempts), (io::ErrorKind::AddrInUse, 32));
+    }
+
     #[tokio::test]
     async fn silent_peer() {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();

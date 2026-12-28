@@ -1,5 +1,17 @@
 # RillRoute 版本记录
 
+## v0.3.1
+
+安全及稳定性维护版本（保持纯 Rust 与原有跨平台发布流程）。
+
+- 入站：限制非透明 DIRECT 访问公网目标，校验解析后实际连接的 IP；HTTP 请求及 SOCKS5 握手校验、超时和 IPv6 回环地址规范化。透明代理/TUN 保留局域网访问能力。
+- AnyTLS：有界队列、背压及流回收，关闭/淘汰会话时释放传输任务。
+- WebSocket/gRPC：校验握手，修复部分写入及长度、varint 边界；控制器按实例限制连接与 Ping/Pong 超时，拒绝模糊身份令牌及非法 Host/Origin。
+- DNS 与 HTTP：限制 DoH 响应体，校验 UDP DNS 来源及事务号、TCP 读取超时，拒绝部分压缩域名；严格代理 CONNECT 响应、请求头及订阅分块解析，总传输超时。
+- Hysteria2/TUIC、Shadowsocks-2022、WireGuard/REALITY：严格帧长度及认证响应校验、密钥清理、QUIC 流并发与端点生命周期、临时端口重试。
+- TUN 防止监听套接字错配，修正回环/TUN UDP 会话配额；未实现的 Hysteria2 obfs（含 salamander）明确拒绝，不再静默降级。
+- 延迟探测拒绝私网目标；局域网自定义探测需要改为公网 HTTP(S) 目标。增强本地回归测试，基准性能仍以对应版本实际测量为准。
+
 ## v0.3.0
 
 - 补充通过原生 CI 及跨平台构建门禁的自动 Release、SHA256SUMS.txt、语言统计及下游迁移指南；移除宿主专用域名的核心硬编码。

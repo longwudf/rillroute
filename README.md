@@ -30,6 +30,8 @@ cargo build --locked --release -p rillroute
 
 最小配置只在本机 7890 端口提供 HTTP 和 SOCKS5 TCP 入站，默认直连。Windows 使用 `target\release\rillroute.exe`。启用本地 DNS 和 REST 可选用 [example.yaml](configs/example.yaml)。使用 Ctrl+C 关闭，Unix 下可发送 SIGHUP 重载。
 
+v0.3.1 安全兼容性提示：非透明 DIRECT TCP 及延迟探测仅允许公网目标；透明代理/TUN 仍支持局域网访问。控制器 WebSocket 客户端须应答 Ping；不支持的 Hysteria2 obfs（含 salamander）配置将直接报错。
+
 ## 构建选项
 
 核心库默认不启用可选能力。CLI 默认关闭 tproxy、reality、vision、wireguard 和 tun，其余开关默认开启，监听器按 YAML 配置启动。

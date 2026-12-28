@@ -146,11 +146,20 @@ impl CipherKind {
     }
 }
 
+#[derive(zeroize::ZeroizeOnDrop)]
 struct TrafficCipher {
+    #[zeroize(skip)]
     kind: CipherKind,
     key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
+}
+
+#[cfg(test)]
+#[test]
+fn traffic_cipher_has_drop_guard() {
+    fn protected<T: zeroize::ZeroizeOnDrop>() {}
+    protected::<TrafficCipher>();
 }
 
 impl TrafficCipher {

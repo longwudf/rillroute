@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-rillroute-core = { git = "https://github.com/longwudf/rillroute", tag = "v0.3.0", default-features = false, features = ["yaml", "dns", "quic", "embedded-geosite", "udp"] }
+rillroute-core = { git = "https://github.com/longwudf/rillroute", tag = "v0.3.1", default-features = false, features = ["yaml", "dns", "quic", "embedded-geosite", "udp"] }
 ```
 
 Linux 透明代理增加 `redirect` 或 `tproxy`；需要隧道时显式开启 `tun`、`wireguard`、`reality`、`vision`。以实际平台和协议清单选择 Feature。项目及衍生集成遵循 GPL-3.0-only；第三方数据保留其许可和来源。

@@ -126,17 +126,26 @@ use rillroute_core::EngineHandle;
 #[cfg(feature = "controller")]
 mod controller;
 
-struct Admin(Option<tokio::net::TcpListener>);
+struct Admin(
+    Option<tokio::net::TcpListener>,
+    #[cfg(feature = "controller-ws")] controller::WsSlots,
+);
 impl Admin {
     async fn bind(addr: Option<std::net::SocketAddr>) -> Result<Self, String> {
-        if let Some(a) = addr {
-            return Ok(Self(Some(
+        let listener = if let Some(a) = addr {
+            Some(
                 tokio::net::TcpListener::bind(a)
                     .await
                     .map_err(|e| e.to_string())?,
-            )));
-        }
-        Ok(Self(None))
+            )
+        } else {
+            None
+        };
+        Ok(Self(
+            listener,
+            #[cfg(feature = "controller-ws")]
+            controller::WsSlots::default(),
+        ))
     }
     async fn start(handle: &EngineHandle) -> Result<Self, String> {
         Self::bind(handle.config().controller).await
@@ -153,8 +162,18 @@ impl Admin {
             if let Ok(permit) = _slots.clone().try_acquire_owned() {
                 let h = _handle.clone();
                 let tx = _tx.clone();
+                #[cfg(feature = "controller-ws")]
+                let ws_slots = self.1.clone();
                 tokio::spawn(async move {
-                    let _ = controller::serve(stream, h, tx, permit).await;
+                    let _ = controller::serve(
+                        stream,
+                        h,
+                        tx,
+                        permit,
+                        #[cfg(feature = "controller-ws")]
+                        ws_slots,
+                    )
+                    .await;
                 });
             }
             return Ok(());

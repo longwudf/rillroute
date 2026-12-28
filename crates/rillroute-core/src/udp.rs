@@ -288,6 +288,15 @@ impl Nat {
         })
     }
 }
+// Limit each untrusted LAN client to half the shared pool, but a local
+// single-client SOCKS or TUN deployment can use the configured global limit.
+fn per_client_cap(cap: usize, ip: IpAddr, tun: bool) -> usize {
+    if ip.to_canonical().is_loopback() || tun {
+        cap
+    } else {
+        (cap / 2).max(1)
+    }
+}
 impl Association {
     pub(crate) fn dispatch(
         &self,
@@ -321,12 +330,16 @@ impl Association {
             return;
         }
         let cap = snap.config.udp_max_sessions.unwrap_or(nat.cap).min(nat.cap);
+        #[cfg(feature = "tun")]
+        let tun = matches!(path, ReturnPath::Tun(..));
+        #[cfg(not(feature = "tun"))]
+        let tun = false;
         if entries.len() >= cap
             || entries
                 .keys()
                 .filter(|k| k.client.ip() == client.ip())
                 .count()
-                >= (cap / 2).max(1)
+                >= per_client_cap(cap, client.ip(), tun)
         {
             return reject();
         }
@@ -348,10 +361,6 @@ impl Association {
         route.udp = true;
         route.destination_ip = key.original.ip();
         route.transparent = !matches!(path, ReturnPath::Socks(_));
-        #[cfg(feature = "tun")]
-        let tun = matches!(path, ReturnPath::Tun(..));
-        #[cfg(not(feature = "tun"))]
-        let tun = false;
         let via = if tun {
             "Tun"
         } else if route.transparent {
@@ -444,16 +453,8 @@ pub(crate) async fn associate(
     mut client: TcpStream,
     peer: SocketAddr,
     st: Arc<State>,
-    atyp: u8,
+    port: u16,
 ) -> io::Result<()> {
-    let n = match atyp {
-        1 => 4,
-        4 => 16,
-        3 => client.read_u8().await? as usize,
-        _ => return Err(invalid()),
-    };
-    client.read_exact(&mut vec![0; n]).await?;
-    let port = client.read_u16().await?;
     let relay = Arc::new(UdpSocket::bind(SocketAddr::new(client.local_addr()?.ip(), 0)).await?);
     let mut response = vec![5, 0, 0];
     response.extend(TargetAddr::Ip(relay.local_addr()?).to_socks5_bytes());
@@ -480,6 +481,16 @@ pub(crate) async fn associate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_limits() {
+        assert_eq!(per_client_cap(32, "127.0.0.1".parse().unwrap(), false), 32);
+        assert_eq!(
+            per_client_cap(32, "::ffff:127.0.0.1".parse().unwrap(), false),
+            32
+        );
+        assert_eq!(per_client_cap(32, "10.0.0.1".parse().unwrap(), true), 32);
+        assert_eq!(per_client_cap(4, "10.0.0.1".parse().unwrap(), false), 2);
+    }
     #[test]
     fn buffer_budget() {
         let nat = Nat::new(64);

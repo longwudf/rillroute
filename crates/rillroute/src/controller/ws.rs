@@ -3,6 +3,38 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use sha1::{Digest, Sha1};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+struct Heartbeat {
+    deadline: Instant,
+    nonce: u64,
+    awaiting: bool,
+}
+impl Heartbeat {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + PING_INTERVAL,
+            nonce: 0,
+            awaiting: false,
+        }
+    }
+    fn ping(&mut self, now: Instant) -> Option<[u8; 8]> {
+        if self.awaiting {
+            return None;
+        }
+        self.nonce = self.nonce.wrapping_add(1);
+        self.awaiting = true;
+        self.deadline = now + PONG_TIMEOUT;
+        Some(self.nonce.to_be_bytes())
+    }
+    fn pong(&mut self, now: Instant, reply: &[u8]) {
+        if self.awaiting && reply == self.nonce.to_be_bytes() {
+            self.awaiting = false;
+            self.deadline = now + PING_INTERVAL;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Upgrade<'a> {
     pub requested: bool,
@@ -98,8 +130,20 @@ impl<'a> Upgrade<'a> {
             .await?;
         }
         let mut pending = Box::pin(control(&mut reader));
+        let mut heartbeat = Heartbeat::new(Instant::now());
         loop {
+            if h.controller_secret() != secret {
+                return send(&mut writer, 8, &1008u16.to_be_bytes()).await;
+            }
             let input = tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(heartbeat.deadline)=>{
+                    let Some(nonce) = heartbeat.ping(Instant::now()) else {
+                        return send(&mut writer, 8, &1001u16.to_be_bytes()).await;
+                    };
+                    send(&mut writer,9,&nonce).await?;
+                    continue;
+                }
                 result=&mut pending=>Some(result?),
                 _=tick.tick()=>None,
             };
@@ -107,15 +151,12 @@ impl<'a> Upgrade<'a> {
                 match op {
                     8 => return send(&mut writer, 8, &body).await,
                     9 => send(&mut writer, 10, &body).await?,
-                    10 => {}
+                    10 => heartbeat.pong(Instant::now(), &body),
                     _ => return send(&mut writer, 8, &1002u16.to_be_bytes()).await,
                 }
                 drop(pending);
                 pending = Box::pin(control(&mut reader));
                 continue;
-            }
-            if h.controller_secret() != secret {
-                return send(&mut writer, 8, &1008u16.to_be_bytes()).await;
             }
             let v = match path {
                 "/traffic" => {
@@ -248,4 +289,22 @@ fn memory() -> Value {
     #[cfg(not(any(windows, target_os = "linux")))]
     let (used, limit) = (0, 0);
     json!({"inuse":used,"oslimit":limit})
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    #[test]
+    fn only_matching_pong_renews_deadline() {
+        let t = Instant::now();
+        let mut h = Heartbeat::new(t);
+        assert_eq!(h.deadline, t + PING_INTERVAL);
+        let ping = h.ping(h.deadline).unwrap();
+        let expires = h.deadline;
+        h.pong(expires, b"wrong");
+        assert!(h.ping(expires).is_none());
+        h.pong(expires, &ping);
+        assert_eq!(h.deadline, expires + PING_INTERVAL);
+        assert_ne!(ping, h.ping(h.deadline).unwrap());
+    }
 }

@@ -12,6 +12,34 @@ use tokio::{
 };
 #[cfg(feature = "controller-ws")]
 mod ws;
+#[cfg(feature = "controller-ws")]
+#[derive(Clone)]
+pub(crate) struct WsSlots(std::sync::Arc<tokio::sync::Semaphore>);
+#[cfg(feature = "controller-ws")]
+impl Default for WsSlots {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
+    }
+}
+
+fn header_value(value: &str) -> Option<&str> {
+    (!value.bytes().any(|b| b.is_ascii_control())).then(|| value.trim_matches(' '))
+}
+
+#[cfg(feature = "controller-ws")]
+fn websocket_token<'a>(auth: Option<&'a str>, query: Option<&'a str>) -> Option<&'a str> {
+    match (
+        auth.filter(|s| !s.is_empty()),
+        query.filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(q)) => a
+            .strip_prefix("Bearer ")
+            .filter(|b| bool::from(b.as_bytes().ct_eq(q.as_bytes()))),
+        (Some(a), _) => a.strip_prefix("Bearer "),
+        (_, q) => Some(q.unwrap_or("")),
+    }
+}
+
 type Reload = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 async fn reply(s: &mut TcpStream, cors: &str, code: u16, v: Value) -> io::Result<()> {
@@ -38,6 +66,7 @@ pub async fn serve(
     h: EngineHandle,
     tx: Reload,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    #[cfg(feature = "controller-ws")] ws_slots: WsSlots,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut chunk = [0; 1024];
@@ -52,17 +81,17 @@ pub async fn serve(
             break i + 4;
         }
     };
-    let mut lines = std::str::from_utf8(&raw[..end]).unwrap_or("").lines();
+    let mut lines = std::str::from_utf8(&raw[..end]).unwrap_or("").split("\r\n");
     let mut request = lines.next().unwrap_or("").split_whitespace();
     let method = request.next().unwrap_or("");
     let uri = request.next().unwrap_or("");
     #[cfg(feature = "controller-ws")]
     let mut upgrade = ws::Upgrade::default();
-    let mut token = "";
+    let mut authorization = None;
     let mut length = 0;
     let mut origin = None;
     let mut private = false;
-    let mut host = "";
+    let mut host = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             match k.to_ascii_lowercase().as_str() {
@@ -70,17 +99,35 @@ pub async fn serve(
                 k @ ("upgrade" | "connection" | "sec-websocket-version" | "sec-websocket-key") => {
                     upgrade.header(k, v.trim())
                 }
-                "authorization" => token = v.trim().strip_prefix("Bearer ").unwrap_or(""),
+                "authorization" => {
+                    if authorization.replace(v.trim()).is_some() {
+                        return reply(&mut stream, "", 401, json!({})).await;
+                    }
+                }
                 "content-length" => length = v.trim().parse::<usize>().unwrap_or(usize::MAX),
                 "transfer-encoding" => return Ok(()),
                 "access-control-request-private-network" => private = v.trim() == "true",
-                "origin" if origin.is_some() => return Ok(()),
-                "origin" => origin = Some(v.trim()),
-                "host" => host = v.trim(),
+                "origin" | "host" => {
+                    let Some(value) = header_value(v) else {
+                        return reply(&mut stream, "", 400, json!({})).await;
+                    };
+                    let slot = if k.eq_ignore_ascii_case("host") {
+                        &mut host
+                    } else {
+                        &mut origin
+                    };
+                    if slot.replace(value).is_some() {
+                        return reply(&mut stream, "", 400, json!({})).await;
+                    }
+                }
                 _ => {}
             }
         }
     }
+    let host = host.unwrap_or("");
+    let token = authorization
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
     let (secret, cfg) = h.controller_policy();
     let mut cors = String::new();
     if let Some(o) = origin {
@@ -109,8 +156,11 @@ pub async fn serve(
     #[cfg(feature = "controller-ws")]
     let query_token = ws::param(query, "token").map(decode);
     #[cfg(feature = "controller-ws")]
-    let token = if upgrade.requested && token.is_empty() {
-        query_token.as_deref().unwrap_or("")
+    let token = if upgrade.requested {
+        let Some(token) = websocket_token(authorization, query_token.as_deref()) else {
+            return reply(&mut stream, &cors, 401, json!({})).await;
+        };
+        token
     } else {
         token
     };
@@ -129,8 +179,7 @@ pub async fn serve(
         {
             return reply(&mut stream, &cors, 400, json!({})).await;
         }
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-        let Ok(_slot) = SLOTS.try_acquire() else {
+        let Ok(_slot) = ws_slots.0.try_acquire_owned() else {
             return reply(&mut stream, &cors, 503, json!({})).await;
         };
         drop(_permit);
@@ -333,4 +382,33 @@ pub(crate) fn connections(h: &EngineHandle) -> Value {
         "downloadTotal":t.down_total.load(Ordering::Relaxed),
         "connections":rows
     })
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn reject_controls_before_trimming_headers() {
+        assert_eq!(header_value(" localhost:9090 "), Some("localhost:9090"));
+        for b in [0u8, 9, 10, 13, 31, 127] {
+            assert!(header_value(&format!("http://localhost{}", b as char)).is_none());
+        }
+    }
+    #[cfg(feature = "controller-ws")]
+    #[test]
+    fn independent_slots_and_unambiguous_tokens() {
+        let a = WsSlots::default();
+        let b = WsSlots::default();
+        let all = a.0.try_acquire_many(8).unwrap();
+        assert!(a.0.try_acquire().is_err());
+        assert!(b.0.try_acquire().is_ok());
+        drop(all);
+        assert_eq!(websocket_token(Some("Bearer good"), Some("wrong")), None);
+        assert_eq!(websocket_token(Some("invalid"), Some("good")), None);
+        assert_eq!(
+            websocket_token(Some("Bearer good"), Some("good")),
+            Some("good")
+        );
+        assert_eq!(websocket_token(None, Some("good")), Some("good"));
+    }
 }

@@ -159,6 +159,7 @@ impl Assembler {
 type Routes = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 struct Hub {
     conn: Connection,
+    _hy2: Option<Arc<super::Hy2ConnState>>,
     routes: Routes,
     task: tokio::task::JoinHandle<()>,
 }
@@ -167,33 +168,55 @@ impl Drop for Hub {
         self.task.abort()
     }
 }
+// Read independent TUIC uni-streams concurrently, with a strict per-connection
+// allocation/task bound. Dropping this pump aborts the outstanding reads.
+async fn read_uni_frames<A, F, R, E>(mut accept: A, mut deliver: impl FnMut(Vec<u8>))
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Result<R, E>>,
+    R: std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
+{
+    let mut reads = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            done = reads.join_next(), if !reads.is_empty() => {
+                if let Some(Ok(Some(frame))) = done { deliver(frame); }
+            }
+            result = accept(), if reads.len() < 8 => {
+                let Ok(read)=result else { break };
+                reads.spawn(async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(3),read).await.ok().flatten()
+                });
+            }
+        }
+    }
+}
 async fn pump(conn: Connection, mode: Mode, routes: Routes) {
     let mut assembler = Assembler::default();
-    loop {
-        let data = if mode == Mode::Stream {
-            let Ok(mut s) = conn.accept_uni().await else {
-                break;
-            };
-            let Ok(Ok(v)) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), s.read_to_end(66000)).await
-            else {
-                continue;
-            };
-            v
-        } else {
-            let Ok(d) = conn.read_datagram().await else {
-                break;
-            };
-            d.to_vec()
-        };
-        let Some(f) = parse(mode, &data) else {
-            continue;
+    let mut deliver = |data: &[u8]| {
+        let Some(f) = parse(mode, data) else {
+            return;
         };
         let table = routes.lock().unwrap();
         if let Some(tx) = table.get(&f.id) {
             if let Some(v) = assembler.push(f) {
                 let _ = tx.try_send(v);
             }
+        }
+    };
+    if mode == Mode::Stream {
+        read_uni_frames(
+            || async {
+                let mut s = conn.accept_uni().await?;
+                Ok::<_, quinn::ConnectionError>(async move { s.read_to_end(66000).await.ok() })
+            },
+            |frame| deliver(&frame),
+        )
+        .await;
+    } else {
+        while let Ok(data) = conn.read_datagram().await {
+            deliver(&data);
         }
     }
     routes.lock().unwrap().clear()
@@ -206,6 +229,7 @@ impl Hubs {
         conn: Connection,
         mode: Mode,
         target: &TargetAddr,
+        hy2: Option<Arc<super::Hy2ConnState>>,
     ) -> io::Result<Box<dyn UdpSession>> {
         if mode != Mode::Stream && conn.max_datagram_size().is_none() {
             return Err(io::Error::new(
@@ -220,7 +244,12 @@ impl Hubs {
             .unwrap_or_else(|| {
                 let routes = Routes::default();
                 let task = tokio::spawn(pump(conn.clone(), mode, routes.clone()));
-                let hub = Arc::new(Hub { conn, routes, task });
+                let hub = Arc::new(Hub {
+                    conn,
+                    routes,
+                    task,
+                    _hy2: hy2,
+                });
                 *lock = Arc::downgrade(&hub);
                 hub
             });
@@ -328,6 +357,41 @@ impl UdpSession for Session {
         })
     }
 }
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_stream_does_not_block_following_stream() {
+    use tokio::sync::oneshot;
+    let (hold, slow) = oneshot::channel::<Vec<u8>>();
+    let (ready, fast) = oneshot::channel::<Vec<u8>>();
+    let mut streams = [slow, fast].into_iter();
+    ready.send(vec![7]).unwrap();
+    let (tx, mut rx) = mpsc::channel(2);
+    let pump = tokio::spawn(read_uni_frames(
+        move || {
+            let next = streams.next();
+            async move {
+                match next {
+                    Some(r) => Ok::<_, ()>(async move { r.await.ok() }),
+                    None => std::future::pending().await,
+                }
+            }
+        },
+        move |f| {
+            tx.try_send(f).unwrap();
+        },
+    ));
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        [7]
+    );
+    hold.send(vec![8]).unwrap();
+    assert_eq!(rx.recv().await.unwrap(), [8]);
+    pump.abort();
+}
+
 #[test]
 fn reordered_fragments() {
     for mode in [Mode::Hy, Mode::Native, Mode::Stream] {

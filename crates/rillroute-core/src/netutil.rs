@@ -310,11 +310,27 @@ pub async fn dns_query_simple(
     let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
     sock.send_to(&pkt, server).await?;
     let mut resp = [0u8; 1500];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut resp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
-    let buf = &resp[..n];
-    dns_response(txid, buf)
+    let n = recv_dns_udp(&sock, server, txid, &mut resp).await?;
+    dns_response(txid, &resp[..n])
+}
+
+/// Discard unrelated packets without restarting the query's single deadline.
+pub(crate) async fn recv_dns_udp(
+    sock: &tokio::net::UdpSocket,
+    server: SocketAddr,
+    txid: u16,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (n, peer) = sock.recv_from(buf).await?;
+            if peer == server && n >= 12 && buf[..2] == txid.to_be_bytes() && buf[2] & 0x80 != 0 {
+                return Ok(n);
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns udp timeout"))?
 }
 pub(crate) fn dns_request(host: &str, qtype: u16) -> io::Result<(u16, Vec<u8>)> {
     let mut pkt = Vec::with_capacity(64);

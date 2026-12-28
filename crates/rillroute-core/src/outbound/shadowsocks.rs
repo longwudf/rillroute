@@ -289,6 +289,7 @@ impl Outbound for ShadowsocksOutbound {
                 dec: None,
                 dec_nonce: [0u8; 12],
                 dec_2022_hdr_done: !self.cipher.is_2022(),
+                read_failed: false,
                 read_raw: BytesMut::with_capacity(4096),
                 read_plain: BytesMut::new(),
                 write_pending: BytesMut::new(),
@@ -308,13 +309,43 @@ struct SsAeadStream {
     dec: Option<AeadBox>,
     dec_nonce: [u8; 12],
     dec_2022_hdr_done: bool,
+    read_failed: bool,
     read_raw: BytesMut,
     read_plain: BytesMut,
     write_pending: BytesMut,
     expected_chunk_len: Option<usize>,
 }
 
+fn response_initial_length(plain: &[u8], request_salt: &[u8], now: u64) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SS-2022 response header",
+        )
+    };
+    let end = 9 + request_salt.len();
+    if plain.len() != end + 2 || plain[0] != 1 || plain[9..end] != *request_salt {
+        return Err(invalid());
+    }
+    let stamp = u64::from_be_bytes(plain[1..9].try_into().unwrap());
+    if stamp.abs_diff(now) > 30 {
+        return Err(invalid());
+    }
+    Ok(u16::from_be_bytes(plain[end..].try_into().unwrap()) as usize)
+}
+
 impl SsAeadStream {
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.write_pending.is_empty() {
+            let n =
+                std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_pending))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.write_pending.advance(n);
+        }
+        Poll::Ready(Ok(()))
+    }
     fn try_decrypt(&mut self) -> io::Result<()> {
         if self.dec.is_none() {
             let slen = self.kind.salt_len();
@@ -336,14 +367,11 @@ impl SsAeadStream {
             let ct = self.read_raw.split_to(hdr_ct_len);
             let plain = self.dec.as_ref().unwrap().open(&self.dec_nonce, &ct)?;
             inc_nonce(&mut self.dec_nonce);
-            if plain[0] != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SS-2022 bad resp header type",
-                ));
-            }
-            let init_len =
-                u16::from_be_bytes([plain[hdr_plain_len - 2], plain[hdr_plain_len - 1]]) as usize;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid local clock"))?
+                .as_secs();
+            let init_len = response_initial_length(&plain, &self.req_salt, now)?;
             self.dec_2022_hdr_done = true;
             if init_len > 0 {
                 self.expected_chunk_len = Some(init_len);
@@ -380,6 +408,9 @@ impl AsyncRead for SsAeadStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.read_failed {
+            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        }
         loop {
             if !self.read_plain.is_empty() {
                 let n = self.read_plain.len().min(buf.remaining());
@@ -398,6 +429,7 @@ impl AsyncRead for SsAeadStream {
                     }
                     self.read_raw.extend_from_slice(filled);
                     if let Err(e) = self.try_decrypt() {
+                        self.read_failed = true;
                         return Poll::Ready(Err(e));
                     }
                 }
@@ -412,22 +444,7 @@ impl AsyncWrite for SsAeadStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if !self.write_pending.is_empty() {
-            while !self.write_pending.is_empty() {
-                let data = self.write_pending.clone();
-                match Pin::new(&mut self.inner).poll_write(cx, &data) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "ss write zero",
-                        )))
-                    }
-                    Poll::Ready(Ok(n)) => self.write_pending.advance(n),
-                }
-            }
-        }
+        std::task::ready!(self.poll_drain(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -439,43 +456,135 @@ impl AsyncWrite for SsAeadStream {
         inc_nonce(&mut self.enc_nonce);
         self.write_pending.extend_from_slice(&c_len);
         self.write_pending.extend_from_slice(&c_data);
-        while !self.write_pending.is_empty() {
-            let data = self.write_pending.clone();
-            match Pin::new(&mut self.inner).poll_write(cx, &data) {
-                Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "ss write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => self.write_pending.advance(n),
-            }
+        // This bounded frame is now owned by the stream, even if the transport
+        // only accepts part of it before Pending.
+        if let Poll::Ready(Err(e)) = self.poll_drain(cx) {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(chunk.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.write_pending.is_empty() {
-            let data = self.write_pending.clone();
-            match Pin::new(&mut self.inner).poll_write(cx, &data) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "ss flush zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => self.write_pending.advance(n),
-            }
-        }
+        std::task::ready!(self.poll_drain(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drain(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tcp_regression {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    fn stream(inner: BoxStream, master: &[u8], salt: &[u8]) -> SsAeadStream {
+        let kind = CipherKind::Ss2022Aes128Gcm;
+        SsAeadStream {
+            inner,
+            kind,
+            master_key: master.to_vec(),
+            req_salt: salt.to_vec(),
+            enc: AeadBox::new(kind, &derive_subkey(kind, master, salt)),
+            enc_nonce: [0; 12],
+            dec: None,
+            dec_nonce: [0; 12],
+            dec_2022_hdr_done: false,
+            read_failed: false,
+            read_raw: BytesMut::new(),
+            read_plain: BytesMut::new(),
+            write_pending: BytesMut::new(),
+            expected_chunk_len: None,
+        }
+    }
+
+    fn header(stamp: u64, salt: &[u8], n: u16) -> Vec<u8> {
+        let mut h = vec![1];
+        h.extend(stamp.to_be_bytes());
+        h.extend(salt);
+        h.extend(n.to_be_bytes());
+        h
+    }
+
+    #[test]
+    fn timestamp_window_inclusive_in_both_directions() {
+        for stamp in [970, 1000, 1030] {
+            assert_eq!(
+                response_initial_length(&header(stamp, &[3; 16], 3), &[3; 16], 1000).unwrap(),
+                3
+            );
+        }
+        for stamp in [0, 969, 1031, u64::MAX] {
+            assert!(response_initial_length(&header(stamp, &[3; 16], 3), &[3; 16], 1000).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn authenticated_response_bound_to_request_and_clock() {
+        let master = [4; 16];
+        let req = [5; 16];
+        let srv = [6; 16];
+        let kind = CipherKind::Ss2022Aes128Gcm;
+        let codec = AeadBox::new(kind, &derive_subkey(kind, &master, &srv));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (echo, stamp, valid) in [
+            (req, now, true),
+            ([7; 16], now, false),
+            (req, now - 60, false),
+        ] {
+            let (inner, mut peer) = duplex(256);
+            let mut boxed = stream(Box::new(inner), &master, &req);
+            let mut frame = srv.to_vec();
+            let mut nonce = [0; 12];
+            frame.extend(codec.seal(&nonce, &header(stamp, &echo, 3)));
+            inc_nonce(&mut nonce);
+            frame.extend(codec.seal(&nonce, b"abc"));
+            peer.write_all(&frame).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            let r = boxed.read_to_end(&mut data).await;
+            if valid {
+                assert_eq!(r.unwrap(), 3);
+                assert_eq!(data, b"abc");
+            } else {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(data.is_empty());
+                assert!(boxed.read_u8().await.is_err());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn pending_ciphertext_survives_short_writes_and_shutdown() {
+        let master = [8; 16];
+        let salt = [9; 16];
+        let kind = CipherKind::Ss2022Aes128Gcm;
+        let codec = AeadBox::new(kind, &derive_subkey(kind, &master, &salt));
+        let (inner, mut peer) = duplex(3);
+        let mut boxed = stream(Box::new(inner), &master, &salt);
+        let expected = b"bounded-buffer-payload";
+        let collect = async {
+            let mut data = Vec::new();
+            peer.read_to_end(&mut data).await.unwrap();
+            data
+        };
+        let (_, wire) = tokio::join!(
+            async {
+                boxed.write_all(expected).await.unwrap();
+                boxed.shutdown().await.unwrap();
+            },
+            collect
+        );
+        let mut nonce = [0; 12];
+        assert_eq!(
+            codec.open(&nonce, &wire[..18]).unwrap(),
+            (expected.len() as u16).to_be_bytes()
+        );
+        inc_nonce(&mut nonce);
+        assert_eq!(codec.open(&nonce, &wire[18..]).unwrap(), expected);
     }
 }
 

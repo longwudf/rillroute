@@ -132,28 +132,28 @@ async fn transparent_fake_source() {
 }
 #[cfg(feature = "dns")]
 async fn mapped(transparent: bool) {
-    // The DNS listener needs the same port on both transports. In particular,
-    // Windows may reserve a TCP range while handing out those ports for UDP.
-    let mut attempts = 0;
-    let dns = loop {
-        attempts += 1;
-        assert!(attempts <= 32, "no free TCP and UDP port");
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        match UdpSocket::bind(addr).await {
-            Ok(_) => break addr,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                continue
-            }
-            Err(e) => panic!("{e}"),
-        }
-    };
+    // Choose candidates across the unprivileged range rather than repeatedly
+    // taking neighboring port-0 assignments from the same Windows exclusion.
+    // Bind both transports on loopback and never send traffic to other hosts.
     let real = echo().await;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos()
+        ^ std::process::id();
+    let mut dns = None;
+    for i in 0..128u32 {
+        let port = 16000 + ((seed % 30000 + i * 8191) % 30000) as u16;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(tcp) = TcpListener::bind(addr).await else {
+            continue;
+        };
+        if UdpSocket::bind(tcp.local_addr().unwrap()).await.is_ok() {
+            dns = Some(addr);
+            break;
+        }
+    }
+    let dns = dns.expect("no loopback port available for DNS on both transports");
     let (h,a)=setup(&format!("dns:\n enable: true\n listen: {dns}\n enhanced-mode: fake-ip\nhosts:\n echo.example.org: 127.0.0.1\nrules:\n - DOMAIN,echo.example.org,DIRECT\n - MATCH,REJECT")).await;
     let (_tcp, s) = associate(a).await;
     let q=b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04echo\x07example\x03org\x00\x00\x01\x00\x01";
@@ -227,13 +227,18 @@ async fn flood_is_bounded() {
     let two = echo().await;
     roundtrip(&s, one, b"one").await;
     roundtrip(&s, two, b"two").await;
-    // One source is allowed half of the global quota.
+    let three = echo().await;
+    let four = echo().await;
+    roundtrip(&s, three, b"three").await;
+    roundtrip(&s, four, b"four").await;
+    count(&h, 4).await;
+    // Loopback can use all four slots; further destinations must be refused.
     for port in 10000..10500 {
         let mut req = vec![0, 0, 0, 1, 127, 0, 0, 1];
         req.extend((port as u16).to_be_bytes());
         req.push(1);
         s.send(&req).await.unwrap();
-        assert!(h.udp_sessions() <= 2);
+        assert!(h.udp_sessions() <= 4);
     }
     timeout(Duration::from_secs(2), async {
         while h
@@ -247,7 +252,7 @@ async fn flood_is_bounded() {
     })
     .await
     .unwrap();
-    count(&h, 2).await;
+    count(&h, 4).await;
     drop(ctrl);
     count(&h, 0).await;
     h.shutdown().await

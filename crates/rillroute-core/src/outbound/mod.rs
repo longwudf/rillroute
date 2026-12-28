@@ -39,6 +39,51 @@ pub trait Outbound: Send + Sync {
         })
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a>;
+    /// Resolve once, then dial only validated IPs. Do not pass the hostname
+    /// to a proxy for a second (potentially different) destination lookup.
+    /// DIRECT overrides this to retain its configured upstream DNS.
+    fn dial_tcp_public<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+        Box::pin(dial_public_resolved(self, target, None))
+    }
+}
+
+async fn dial_public_resolved<T: Outbound + ?Sized>(
+    outbound: &T,
+    target: &TargetAddr,
+    dns: Option<SocketAddr>,
+) -> io::Result<BoxStream> {
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "public destination required",
+        )
+    };
+    let addresses: Vec<SocketAddr> = if let Some(ip) = target.ip() {
+        vec![SocketAddr::new(ip, target.port())]
+    } else if let TargetAddr::Domain(h, p) = target {
+        if let Some(upstream) = dns {
+            crate::netutil::resolve_host_ips(h, upstream, "ipv4_first")
+                .await?
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, *p))
+                .collect()
+        } else {
+            tokio::net::lookup_host((h.as_str(), *p)).await?.collect()
+        }
+    } else {
+        return Err(denied());
+    };
+    let mut last = denied();
+    for addr in addresses
+        .into_iter()
+        .filter(|addr| crate::netutil::is_public_ip(addr.ip()))
+    {
+        match outbound.dial_tcp(&TargetAddr::Ip(addr)).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 #[derive(Clone)]
@@ -82,7 +127,7 @@ pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>,
         "vless" => Ok(Arc::new(vless::VlessOutbound::new(node, ctx)?)),
         "anytls" => Ok(Arc::new(anytls::AnyTlsOutbound::new(node, ctx))),
         #[cfg(feature = "quic")]
-        "hysteria2" => Ok(Arc::new(quic::Hysteria2Outbound::new(node, ctx))),
+        "hysteria2" => Ok(Arc::new(quic::Hysteria2Outbound::new(node, ctx)?)),
         #[cfg(feature = "quic")]
         "tuic" => Ok(Arc::new(quic::TuicOutbound::new(node, ctx)?)),
         other => Err(format!("不支持的协议类型: {other}")),
@@ -100,11 +145,31 @@ pub async fn probe_outbound(
     outbound: &dyn Outbound,
     test_url: &str,
 ) -> Result<ProbeResult, String> {
-    let parsed = url::Url::parse(test_url)
-        .unwrap_or_else(|_| url::Url::parse("https://www.gstatic.com/generate_204").unwrap());
-    let host = parsed.host_str().unwrap_or("www.gstatic.com").to_string();
+    probe_with_dns(outbound, test_url, None).await
+}
+pub(crate) async fn probe_with_dns(
+    outbound: &dyn Outbound,
+    test_url: &str,
+    dns: Option<SocketAddr>,
+) -> Result<ProbeResult, String> {
+    let parsed = url::Url::parse(test_url).map_err(|_| "invalid probe URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("expected an HTTP(S) probe URL without credentials".into());
+    }
+    let host = match parsed.host().ok_or("probe host required")? {
+        url::Host::Domain(h) if !h.is_empty() => h.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+        _ => return Err("probe host required".into()),
+    };
+    let authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
     let is_https = parsed.scheme() == "https";
-    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
+    let port = parsed
+        .port_or_known_default()
+        .ok_or("probe port required")?;
     let path = if let Some(q) = parsed.query() {
         format!("{}?{}", parsed.path(), q)
     } else {
@@ -113,7 +178,14 @@ pub async fn probe_outbound(
 
     let target = TargetAddr::Domain(host.clone(), port);
     let started = Instant::now();
-    let stream = tokio::time::timeout(Duration::from_secs(8), outbound.dial_tcp(&target))
+    let dial = async {
+        if outbound.kind() == "direct" {
+            outbound.dial_tcp_public(&target).await
+        } else {
+            dial_public_resolved(outbound, &target, dns).await
+        }
+    };
+    let stream = tokio::time::timeout(Duration::from_secs(8), dial)
         .await
         .map_err(|_| "连接节点超时".to_string())?
         .map_err(|e| format!("连接节点失败 · {}", friendly_err(&e)))?;
@@ -132,7 +204,7 @@ pub async fn probe_outbound(
     };
 
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RillRoute/1.0\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: RillRoute/1.0\r\nConnection: close\r\n\r\n"
     );
     tokio::time::timeout(Duration::from_secs(5), io_stream.write_all(req.as_bytes()))
         .await
@@ -307,5 +379,70 @@ impl crate::udp::UdpSession for DatagramStream {
             r.read_exact(&mut output).await?;
             Ok(output)
         })
+    }
+}
+
+#[cfg(test)]
+mod probe_policy_tests {
+    use super::*;
+    struct NoNetwork;
+    impl Outbound for NoNetwork {
+        fn name(&self) -> &str {
+            "fixture"
+        }
+        fn kind(&self) -> &str {
+            "fixture"
+        }
+        fn dial_tcp<'a>(&'a self, _target: &'a TargetAddr) -> DialFuture<'a> {
+            panic!("denied probes must not dial an outbound")
+        }
+    }
+    #[tokio::test]
+    async fn public_probe_uses_pinned_address_and_original_authority() {
+        struct Mock;
+        impl Outbound for Mock {
+            fn name(&self) -> &str {
+                "fixture"
+            }
+            fn kind(&self) -> &str {
+                "fixture"
+            }
+            fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
+                Box::pin(async move {
+                    assert_eq!(*target, TargetAddr::Ip("1.1.1.1:8080".parse().unwrap()));
+                    let (client, mut fixture) = tokio::io::duplex(512);
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            head.push(fixture.read_u8().await.unwrap());
+                            assert!(head.len() < 512);
+                        }
+                        assert!(head
+                            .starts_with(b"GET /check?q=yes HTTP/1.1\r\nHost: 1.1.1.1:8080\r\n"));
+                        fixture
+                            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                            .await
+                            .unwrap();
+                    });
+                    Ok(Box::new(client) as BoxStream)
+                })
+            }
+        }
+        assert!(probe_outbound(&Mock, "http://1.1.1.1:8080/check?q=yes")
+            .await
+            .is_ok());
+    }
+    #[tokio::test]
+    async fn unsafe_probe_destinations_fail_before_dial() {
+        for target in [
+            "file:///path",
+            "http://[::1]/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://[::ffff:127.0.0.1]/",
+            "invalid url",
+        ] {
+            assert!(probe_outbound(&NoNetwork, target).await.is_err());
+        }
     }
 }

@@ -48,6 +48,41 @@ pub async fn fetch_https(
     upstream_dns: SocketAddr,
     via_proxy: Option<&dyn Outbound>,
 ) -> Result<(Vec<u8>, SubscriptionUsage), String> {
+    fetch_with_deadline(
+        url_str,
+        opts,
+        upstream_dns,
+        via_proxy,
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+async fn fetch_with_deadline(
+    url_str: &str,
+    opts: &DownloadOptions,
+    upstream_dns: SocketAddr,
+    via_proxy: Option<&dyn Outbound>,
+    total_timeout: Duration,
+) -> Result<(Vec<u8>, SubscriptionUsage), String> {
+    if http::HeaderValue::from_str(&opts.user_agent).is_err() {
+        return Err("Invalid subscription User-Agent".into());
+    }
+    // One deadline for the entire fetch, including redirects and slow bodies.
+    tokio::time::timeout(
+        total_timeout,
+        fetch_inner(url_str, opts, upstream_dns, via_proxy),
+    )
+    .await
+    .map_err(|_| "Subscription transfer timed out".to_owned())?
+}
+
+async fn fetch_inner(
+    url_str: &str,
+    opts: &DownloadOptions,
+    upstream_dns: SocketAddr,
+    via_proxy: Option<&dyn Outbound>,
+) -> Result<(Vec<u8>, SubscriptionUsage), String> {
     let mut current_url = url_str.trim().to_string();
     let initial = url::Url::parse(&current_url).map_err(|_| "订阅 URL 格式无效".to_string())?;
     if initial.scheme() != "https" || initial.host_str().is_none() || current_url.len() > 4096 {
@@ -189,8 +224,10 @@ pub async fn fetch_https(
                     location = Some(val.to_string());
                 } else if kl == "subscription-userinfo" {
                     usage = parse_userinfo(val);
-                } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
-                {
+                } else if kl == "transfer-encoding" {
+                    if is_chunked || !val.eq_ignore_ascii_case("chunked") {
+                        return Err("Unsupported subscription transfer coding".into());
+                    }
                     is_chunked = true;
                 }
             }
@@ -214,7 +251,7 @@ pub async fn fetch_https(
 
         let body_raw = &raw[pos + 4..];
         let body = if is_chunked {
-            decode_chunked(body_raw)
+            decode_chunked(body_raw)?
         } else {
             body_raw.to_vec()
         };
@@ -226,33 +263,47 @@ pub async fn fetch_https(
     Err("订阅 HTTPS 跳转次数过多".into())
 }
 
-fn decode_chunked(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let len_str = std::str::from_utf8(&raw[pos..pos + crlf])
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let Ok(clen) = usize::from_str_radix(len_str, 16) else {
-            break;
-        };
-        pos += crlf + 2;
-        if clen == 0 || pos + clen > raw.len() {
-            break;
+fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const BAD: &str = "Invalid chunked subscription body";
+    fn line<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8], &'static str> {
+        let end = raw.windows(2).position(|w| w == b"\r\n").ok_or(BAD)?;
+        let result = &raw[..end];
+        *raw = &raw[end + 2..];
+        if result
+            .iter()
+            .any(|b| *b < 0x20 && *b != b'\t' || *b == 0x7f)
+        {
+            return Err(BAD);
         }
-        out.extend_from_slice(&raw[pos..pos + clen]);
-        pos += clen;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        }
+        Ok(result)
     }
-    out
+    let mut body = Vec::with_capacity(raw.len().min(MAX_SOURCE_BYTES));
+    loop {
+        let head = line(&mut raw)?;
+        let token = head.split(|&b| b == b';').next().ok_or(BAD)?;
+        if token.is_empty() || !token.iter().all(u8::is_ascii_hexdigit) {
+            return Err(BAD);
+        }
+        let len = usize::from_str_radix(std::str::from_utf8(token).map_err(|_| BAD)?, 16)
+            .map_err(|_| BAD)?;
+        if len == 0 {
+            loop {
+                let trailer = line(&mut raw)?;
+                if trailer.is_empty() {
+                    return if raw.is_empty() { Ok(body) } else { Err(BAD) };
+                }
+                let colon = trailer.iter().position(|&b| b == b':').ok_or(BAD)?;
+                http::HeaderName::from_bytes(&trailer[..colon]).map_err(|_| BAD)?;
+                http::HeaderValue::from_bytes(&trailer[colon + 1..]).map_err(|_| BAD)?;
+            }
+        }
+        if len > MAX_SOURCE_BYTES - body.len() || len > raw.len() {
+            return Err(BAD);
+        }
+        let (chunk, rest) = raw.split_at(len);
+        raw = rest.strip_prefix(b"\r\n").ok_or(BAD)?;
+        body.extend_from_slice(chunk);
+    }
 }
 
 pub fn parse_userinfo(hdr: &str) -> SubscriptionUsage {
@@ -1106,4 +1157,68 @@ fn parse_one_link(link: &str) -> Option<Node> {
         _ => {}
     }
     Some(n)
+}
+
+#[cfg(test)]
+mod fetch_safety_tests {
+    use super::*;
+    use crate::outbound::DialFuture;
+
+    struct Stalled;
+    impl Outbound for Stalled {
+        fn name(&self) -> &str {
+            "fixture"
+        }
+        fn kind(&self) -> &str {
+            "fixture"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> DialFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn complete_chunked_message_required() {
+        assert_eq!(
+            decode_chunked(b"3;fixture=1\r\none\r\n3\r\ntwo\r\n0\r\nNote: fine\r\n\r\n").unwrap(),
+            b"onetwo"
+        );
+        assert!(decode_chunked(b"0\r\n\r\n").unwrap().is_empty());
+        for bad in [
+            &b"4\r\nabc"[..],
+            &b"2\r\nab\r\n"[..],
+            &b"2\r\nab0\r\n\r\n"[..],
+            &b"q\r\n"[..],
+            &b"0\r\n"[..],
+            &b"0\r\nno-colon\r\n\r\n"[..],
+            &b"0\r\n\r\nsuffix"[..],
+            &b"ffffffffffffffffffffffffffffff\r\n"[..],
+        ] {
+            assert!(decode_chunked(bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_invalid_agent_before_dial_and_obeys_one_deadline() {
+        let opts = DownloadOptions {
+            user_agent: "fixture\r\n".into(),
+            ..Default::default()
+        };
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let url = "https://example.org/feed";
+        let result = fetch_https(url, &opts, addr, Some(&Stalled))
+            .await
+            .unwrap_err();
+        assert_eq!(result, "Invalid subscription User-Agent");
+        let result = fetch_with_deadline(
+            url,
+            &DownloadOptions::default(),
+            addr,
+            Some(&Stalled),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(result, "Subscription transfer timed out");
+    }
 }

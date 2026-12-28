@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, GroupKind, LoadBalanceStrategy, ProxyGroupConfig};
-use crate::outbound::{build_outbound, probe_outbound, DialContext, Outbound};
+use crate::outbound::{build_outbound, probe_with_dns, DialContext, Outbound};
 use regex_lite::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -38,6 +38,7 @@ pub struct ProxyManager {
     pub groups: HashMap<String, GroupRuntime>,
     pub group_order: Vec<String>,
     pub latencies: Arc<RwLock<HashMap<String, i64>>>, // -1 = failed/timeout, >=0 = ms
+    upstream_dns: SocketAddr,
     probe_slots: Arc<Semaphore>,
     aliases: HashMap<String, HashMap<String, String>>,
 }
@@ -308,6 +309,7 @@ impl ProxyManager {
             groups,
             group_order,
             latencies: Arc::new(RwLock::new(HashMap::new())),
+            upstream_dns,
             probe_slots: Arc::new(Semaphore::new(4)),
             aliases,
         })
@@ -540,6 +542,7 @@ impl ProxyManager {
             }
             let name = member.clone();
             let url = url.to_owned();
+            let dns = self.upstream_dns;
             // One shared budget across background and manual group checks.
             let slot = self
                 .probe_slots
@@ -552,7 +555,7 @@ impl ProxyManager {
                     let _slot = slot;
                     let ms = match tokio::time::timeout(
                         Duration::from_secs(10),
-                        probe_outbound(ob.as_ref(), &url),
+                        probe_with_dns(ob.as_ref(), &url, Some(dns)),
                     )
                     .await
                     {
