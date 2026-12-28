@@ -41,6 +41,16 @@ jobs:
         run: |
           # macOS ships Bash 3.2, where an empty array is unset under nounset.
           set -eo pipefail
+          # The 48,000-byte UDP loopback test requires a larger Darwin socket cap.
+          # Only change the disposable GitHub macOS runner, and restore on exit.
+          if [ "$RUNNER_OS" = macOS ]; then
+            old_maxdgram=$(sysctl -n net.inet.udp.maxdgram)
+            if [ "$old_maxdgram" -lt 48010 ]; then
+              sudo sysctl -w net.inet.udp.maxdgram=65507
+              trap 'sudo sysctl -w "net.inet.udp.maxdgram=$old_maxdgram"' EXIT
+              test "$(sysctl -n net.inet.udp.maxdgram)" -ge 48010
+            fi
+          fi
           for mode in default full minimal reality vision wireguard tun wireguard,tun yaml,dns yaml,udp yaml,reality yaml,vision yaml,wireguard yaml,tun,dns yaml,udp,reality,vision; do
             args=(--no-default-features)
             case "$mode" in

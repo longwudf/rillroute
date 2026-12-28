@@ -115,6 +115,7 @@ jobs:
           (cd dist; sha256sum * > SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt)
           awk -v tag="$RELEASE_TAG" '$0 == "## " tag { active=1; next } active && /^## / { exit } active {print}' CHANGELOG.md > release-notes.md
           test -s release-notes.md
+          printf '\nmacOS 的 48 KB UDP 回环测试在临时配置 GitHub runner UDP 上限后验收；实际系统仍受操作系统默认 UDP 数据报大小限制。\n' >> release-notes.md
           printf '\n源码、适配及实测边界见仓库 README 和 docs/benchmarks.md。各产物请使用 SHA256SUMS.txt 校验。\n' >> release-notes.md
       - name: Publish only after all gates pass
         env:
