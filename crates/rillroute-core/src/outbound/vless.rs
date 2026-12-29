@@ -18,6 +18,10 @@ const FLOW: &str = "xtls-rprx-vision";
 pub(crate) fn validate(n: &Node) -> Result<(), String> {
     let flow = n.flow.as_deref().unwrap_or("");
     let reality = n.reality_public_key.is_some();
+    #[cfg(any(feature = "reality", feature = "vision"))]
+    if n.initial_key_share.is_some() && !reality && flow.is_empty() {
+        return Err("initial-key-share 需要 REALITY 或 Vision".into());
+    }
     if !reality && n.reality_short_id.is_none() && flow.is_empty() {
         return Ok(());
     }

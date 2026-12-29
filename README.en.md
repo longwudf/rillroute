@@ -1,12 +1,12 @@
 # RillRoute
 
-Version 0.6.0 offers X25519MLKEM768 and X25519 in one TLS 1.3 handshake. The default router build excludes ML-KEM. Xray-core 25.6.8 and 26.12.22 passed TCP, XUDP and bidirectional Vision direct-copy tests with inner TLS 1.3. Outer HelloRetryRequest is unsupported.
+Version 0.6.1 offers X25519MLKEM768 and X25519 in one TLS 1.3 handshake. The default router build excludes ML-KEM. Xray-core 25.6.8 and 26.12.22 passed TCP, XUDP and bidirectional Vision direct-copy tests with inner TLS 1.3. The outer handshake supports one [HelloRetryRequest](docs/vless.md), tested against a controlled local peer.
 
 The CLI supports scheduled HTTPS rule updates with backoff, atomic disk caching and offline reloads. The release includes OpenWrt ipk and APK v3 packages for three architectures. See [service and container deployment](docs/deployment.md) and [reproducible peer tests and version limits](docs/interop.md).
 
 A lightweight Rust proxy and routing engine for embedded Linux, containers and desktop clients. A single-threaded Tokio runtime, bounded connections and lazy GeoSite decoding keep memory use predictable. The engine uses no garbage collector.
 
-Local AArch64 Linux musl builds of v0.6.0 measure 3.408 MiB by default and 3.640 MiB with all features. XZ preset 6 reduces those files to 1.807 and 1.908 MiB respectively. In the earlier v0.3.0 memory test, WSL2 Linux musl with native TUN and kernel WireGuard measured 4.625 MiB RSS under 32 established light-load TCP flows (not a router benchmark or peak limit). See [measurements and limits](docs/benchmarks.md).
+Local AArch64 Linux musl builds of v0.6.1 measure 3.408 MiB by default and 3.643 MiB with all features. XZ preset 6 reduces those files to 1.808 and 1.910 MiB respectively. On isolated WSL2 Linux x86_64 loopback (Ryzen 5 7500F), single-stream echo reached 106.65 MB/s with DIRECT and 109.15 MB/s with Vision over inner TLS 1.3. Peak RSS across six paths with 64 lightly loaded streams ranged from 4208 to 6380 KiB. Router WAN performance requires separate testing. See [measurements and limits](docs/benchmarks.md).
 
 ```sh
 cargo run --locked --release -p rillroute -- -t -f configs/minimal.yaml

@@ -1,3 +1,64 @@
+# RillRoute v0.6.1 隔离环回基准
+
+AMD Ryzen 5 7500F，6 核，容器可见 12 个逻辑 CPU。Alpine Linux v3.25，x86_64，内核 6.6.87.2-microsoft-standard-WSL2。Windows GNU 主机本地交叉编译的全功能静态 musl Release，SHA-256 为 `8550627231d687eebe11aa3c563dcef4d417ab9630b7a817e363579ea0e8d73e`。以下是单轮观测，未独占 CPU，期间宿主也有编译任务。客户端、回显服务、真实对端和 RillRoute 共享主机。结果受调度、Python 回显及缓冲影响，不能外推为路由器 WAN 性能。
+
+## 复现
+
+~~~sh
+cargo build --release --locked --all-features -p rillroute --target x86_64-unknown-linux-musl
+sh scripts/bench/run.sh target/x86_64-unknown-linux-musl/release/rillroute > bench.jsonl
+~~~
+
+可将参数替换为已解压的 x86_64 Linux musl 全功能发布文件。首次准备见[互操作套件](interop.md)。完全离线时提前准备 `rr-interop:local` 镜像，并将 `RILLROUTE_PEERS` 指向包含 [清单](../scripts/interop/peers.sha256) 中三个同名归档的目录。脚本核对哈希后使用 Docker `--network none`，仅容器内 lo 通信，临时密钥在 tmpfs 生成。首行记录环境和二进制摘要，随后每条路径一行。每项重启代理，DIRECT 也经 SOCKS5。前三个加密协议使用 sing-box 1.14.12，Vision 两项使用 Xray-core 26.12.22、VLESS 和 REALITY 混合组。内层 TLS 1.3 项还检查读写两个方向的直通日志。
+
+## 有效吞吐与进程 CPU
+
+单流与 8 流各持续约 3 秒，每流每轮发送 65,536 字节并逐字节校验回显。MB/s 只计一次有效载荷，1 MB 等于 10⁶ 字节。CPU 取 RillRoute 的 /proc 进程用户态和内核态时间差，100% 为一个逻辑核。JSON 中 single 和 multi 依次记录 MB/s、CPU 百分比和该段峰值 RSS（KiB）。
+
+| 路径 | 单流 MB/s | CPU % | 8 流合计 MB/s | CPU % |
+|---|---:|---:|---:|---:|
+| DIRECT | 106.65 | 37.9 | 125.7 | 39.2 |
+| SS-2022 | 40.23 | 88.0 | 44.49 | 100.0 |
+| Hysteria2+Salamander | 12.04 | 66.1 | 11.99 | 75.4 |
+| TUIC v5 | 33.04 | 88.3 | 37.83 | 100.0 |
+| Vision TCP | 43.04 | 93.8 | 46.89 | 99.9 |
+| Vision TLS 1.3 | 109.15 | 40.7 | 60.97 | 32.9 |
+
+## 建连与首字节延迟（ms）
+
+先预热 5 次，再测 100 条新连接，取升序第 50 和第 99 项。两项均从连接本地 SOCKS5 前起算。建连截至 SOCKS5 成功应答，内层 TLS 项还包含 TLS 握手。首字节截至收到 1 字节回显。允许底层会话复用。
+
+| 路径 | 建连 P50 | P99 | 首字节 P50 | P99 |
+|---|---:|---:|---:|---:|
+| DIRECT | 0.52 | 0.689 | 0.804 | 0.984 |
+| SS-2022 | 0.419 | 0.544 | 1.032 | 1.335 |
+| Hysteria2+Salamander | 0.777 | 0.935 | 1.21 | 1.367 |
+| TUIC v5 | 0.294 | 0.422 | 1.037 | 1.209 |
+| Vision TCP | 3.952 | 26.407 | 4.619 | 27.232 |
+| Vision TLS 1.3 | 5.547 | 6.585 | 6.021 | 7.232 |
+
+## VmRSS（KiB）
+
+就绪后静置 10 秒采样。延迟和吞吐测试后，分别维持 32 和 64 条活动流约 3 秒，每流每轮回显 1 KiB 后等待 20 ms，每 50 ms 采样取最大值。关闭所有客户端连接再等 10 秒。各项均低于 64 流阶段峰值，部分仍高于初始值。单轮回落无法排除长期泄漏，采样也可能错过瞬时峰值。
+
+| 路径 | 空闲 | 32 流峰值 | 64 流峰值 | 回落 |
+|---|---:|---:|---:|---:|
+| DIRECT | 2816 | 3584 | 4208 | 2756 |
+| SS-2022 | 2688 | 3612 | 4556 | 3080 |
+| Hysteria2+Salamander | 2816 | 4700 | 5100 | 3928 |
+| TUIC v5 | 2816 | 5012 | 5488 | 4556 |
+| Vision TCP | 2816 | 5032 | 6380 | 2964 |
+| Vision TLS 1.3 | 2944 | 4492 | 6284 | 2956 |
+
+## AArch64 Linux musl 本地构建
+
+与下表 v0.6.0 同一工具链，XZ 使用 `-T1 -6`。
+
+| 档位 | ELF 字节 | XZ 字节 |
+|---|---:|---:|
+| 默认 | 3573432 | 1895564 |
+| 全功能 | 3820024 | 2003016 |
+
 # RillRoute v0.6.0 体积和互操作
 
 在同一 Windows GNU 工具链下交叉编译 AArch64 Linux musl，使用锁定依赖、Release 和 xz -T1 -6。数据为本地构建，不同宿主的链接与压缩结果可能略有差异。

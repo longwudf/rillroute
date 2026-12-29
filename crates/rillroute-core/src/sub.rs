@@ -709,6 +709,15 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         fingerprint: val_str(v, "fingerprint")
             .and_then(|fp| crate::tls::normalize_fingerprint(&fp).ok()),
         client_fingerprint: val_str(v, "client-fingerprint"),
+        #[cfg(any(feature = "reality", feature = "vision"))]
+        initial_key_share: match v.get("initial-key-share") {
+            None => None,
+            Some(x) => Some(match x.as_str()?.to_ascii_lowercase().as_str() {
+                "x25519" => crate::config::InitialKeyShare::X25519,
+                "x25519mlkem768" => crate::config::InitialKeyShare::X25519MlKem768,
+                _ => return None,
+            }),
+        },
         skip_cert_verify_requested: val_bool(v, "skip-cert-verify"),
         flow: val_str(v, "flow"),
         network: val_str(v, "network"),

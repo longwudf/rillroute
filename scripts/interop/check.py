@@ -297,16 +297,17 @@ def check(i, version="", group=""):
                 print(line)
 
 
-with process("./sing-box", "run", "-c", "sing.json"):
-    for i in range(3):
-        check(i)
-for binary, version, target, group in [
-        ("./xray", "25.6.8", 4443, "001d"),
-        ("./xray26", "26.12.22", 4445, "11ec")]:
-    reality["target"] = f"{IP}:{target}"
-    Path("x.json").write_text(json.dumps(xray))
-    with process(binary, "run", "-c", "x.json"):
-        check(3, version, group)
-operations()
-if failures:
-    raise SystemExit("Failed: "+", ".join(failures))
+if __name__ == "__main__":
+    with process("./sing-box", "run", "-c", "sing.json"):
+        for i in range(3):
+            check(i)
+    for binary, version, target, group in [
+            ("./xray", "25.6.8", 4443, "001d"),
+            ("./xray26", "26.12.22", 4445, "11ec")]:
+        reality["target"] = f"{IP}:{target}"
+        Path("x.json").write_text(json.dumps(xray))
+        with process(binary, "run", "-c", "x.json"):
+            check(3, version, group)
+    operations()
+    if failures:
+        raise SystemExit("Failed: "+", ".join(failures))

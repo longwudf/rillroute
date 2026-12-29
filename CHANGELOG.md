@@ -1,5 +1,11 @@
 # RillRoute 版本记录
 
+## v0.6.1
+
+- REALITY 与 Vision 外层 TLS 1.3 支持单次 HelloRetryRequest、cookie 和两种密钥交换组。默认双份额协商保持不变。可选节点字段 `initial-key-share` 控制首次发送的份额。
+- 修正 Shadowsocks-2022 TCP 接收大数据块时误用旧版 14 位长度掩码的问题，增加 65,535 字节回归。
+- 新增隔离环回[基准套件](docs/benchmarks.md)，测量六条转发路径的有效吞吐、进程 CPU、建连与首字节延迟、活动及回落 RSS。互操作和基准脚本均可使用本地校验过的对端归档。
+
 ## v0.6.0
 
 - REALITY 与 Vision 支持 X25519MLKEM768 和 X25519 双群组协商，默认路由器构建不引入 ML-KEM。原有 REALITY 节点无需修改公钥与 short-id。

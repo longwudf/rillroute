@@ -347,6 +347,43 @@ fn grease_value() -> u16 {
     VALS[(rand::thread_rng().next_u32() as usize) % VALS.len()]
 }
 
+// Keep the original wire image, including randomized GREASE, padding and extension order.
+struct ClientHello {
+    bytes: Vec<u8>,
+    extensions: usize,
+    shares: std::ops::Range<usize>,
+    hybrid: usize,
+}
+impl ClientHello {
+    fn encode(&self, group: Option<u16>, cookie: Option<&[u8]>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes.len() + cookie.map_or(0, |c| c.len() + 4));
+        if let Some(group) = group {
+            let x = self.hybrid + 4 + 1216;
+            let entry = if group == HYBRID_GROUP {
+                &self.bytes[self.hybrid..x]
+            } else {
+                &self.bytes[x..self.shares.end]
+            };
+            out.extend_from_slice(&self.bytes[..self.shares.start]);
+            out.extend_from_slice(&0x33u16.to_be_bytes());
+            out.extend_from_slice(&((entry.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+            out.extend_from_slice(entry);
+            out.extend_from_slice(&self.bytes[self.shares.end..]);
+        } else {
+            out.extend_from_slice(&self.bytes);
+        }
+        if let Some(data) = cookie {
+            push_ext(&mut out, 44, data);
+        }
+        let len = out.len();
+        out[self.extensions..self.extensions + 2]
+            .copy_from_slice(&((len - self.extensions - 2) as u16).to_be_bytes());
+        out[1..4].copy_from_slice(&((len - 4) as u32).to_be_bytes()[1..]);
+        out
+    }
+}
+
 /// Build a browser-fingerprinted TLS 1.3 ClientHello handshake message (without the 5-byte TLS record header).
 /// Session ID sits at fixed byte offset `39..71` (32 bytes), matching Go uTLS / XTLS REALITY.
 fn build_client_hello(
@@ -357,7 +394,7 @@ fn build_client_hello(
     session_id: &[u8; 32],
     x25519_pub: &[u8; 32],
     kem_pub: &ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey>,
-) -> Vec<u8> {
+) -> ClientHello {
     let mut body = Vec::with_capacity(512);
     // legacy_version = TLS 1.2 (0x0303)
     body.extend_from_slice(&[0x03, 0x03]);
@@ -534,6 +571,9 @@ fn build_client_hello(
         ks_entries.extend_from_slice(&1u16.to_be_bytes());
         ks_entries.push(0x00);
     }
+    let extensions = 4 + body.len();
+    let start = extensions + 2 + exts.len();
+    let hybrid = start + 6 + ks_entries.len();
     ks_entries.extend_from_slice(&HYBRID_GROUP.to_be_bytes());
     ks_entries.extend_from_slice(&1216u16.to_be_bytes());
     ks_entries.extend_from_slice(kem_pub);
@@ -545,6 +585,7 @@ fn build_client_hello(
     ks_ext.extend_from_slice(&(ks_entries.len() as u16).to_be_bytes());
     ks_ext.extend_from_slice(&ks_entries);
     push_ext(&mut exts, 0x0033, &ks_ext);
+    let shares = start..extensions + 2 + exts.len();
 
     if !matches!(profile, BrowserProfile::Firefox) {
         push_ext(&mut exts, g_ext2, &[0x00]);
@@ -568,7 +609,12 @@ fn build_client_hello(
     hs.push(((bl >> 8) & 0xff) as u8);
     hs.push((bl & 0xff) as u8);
     hs.extend_from_slice(&body);
-    hs
+    ClientHello {
+        bytes: hs,
+        extensions,
+        shares,
+        hybrid,
+    }
 }
 
 /// Decode REALITY public key (base64url no-pad, base64url padded, std base64, or 64-hex).
@@ -695,102 +741,142 @@ struct ParsedServerHello<'a> {
     ciphertext: Option<&'a ml_kem::Ciphertext<MlKem768>>,
     cipher_suite: u16,
     server_x25519_pub: [u8; 32],
-    is_tls13: bool,
 }
 
-fn parse_server_hello(hs_msg: &[u8]) -> io::Result<ParsedServerHello<'_>> {
-    if hs_msg.len() < 42 || hs_msg[0] != 0x02 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected ServerHello",
-        ));
-    }
-    let body = &hs_msg[4..];
-    if u32::from_be_bytes([0, hs_msg[1], hs_msg[2], hs_msg[3]]) as usize != body.len() {
-        return Err(invalid());
-    }
-    if body[2..34] == HRR {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TLS HelloRetryRequest is not supported",
-        ));
-    }
-    // legacy_version(2) + random(32) + session_id_len(1)
-    if body[..2] != [3, 3] || body[34] != 32 {
-        return Err(invalid());
-    }
-    let sid_len = body[34] as usize;
-    let mut pos = 35 + sid_len;
-    if pos + 5 > body.len() || body[pos + 2] != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated ServerHello",
-        ));
-    }
-    let cipher_suite = u16::from_be_bytes([body[pos], body[pos + 1]]);
-    pos += 3; // cipher_suite(2) + compression(1)
-    let mut is_tls13 = false;
-    let mut server_pub: Option<[u8; 32]> = None;
-    let mut ciphertext = None;
+struct Retry<'a> {
+    suite: u16,
+    group: Option<u16>,
+    cookie: Option<&'a [u8]>,
+}
 
-    if pos + 2 <= body.len() {
-        let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2;
-        let end = pos + exts_len;
-        if end != body.len() {
+enum Hello<'a> {
+    Retry(Retry<'a>),
+    Final(ParsedServerHello<'a>),
+}
+
+fn parse_hello(msg: &[u8]) -> io::Result<Hello<'_>> {
+    // Fixed 32-byte legacy session ID, null compression and TLS 1.3 only.
+    if msg.len() < 76
+        || msg[0] != 2
+        || u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize != msg.len() - 4
+        || msg[4..6] != [3, 3]
+        || msg[38] != 32
+        || msg[73] != 0
+        || u16::from_be_bytes([msg[74], msg[75]]) as usize != msg.len() - 76
+    {
+        return Err(invalid());
+    }
+    let retry = msg[6..38] == HRR;
+    let suite = u16::from_be_bytes([msg[71], msg[72]]);
+    CipherKind::from_suite(suite).ok_or_else(invalid)?;
+    let mut version = false;
+    let mut cookie = None;
+    let mut share = None;
+    let mut rest = &msg[76..];
+    while !rest.is_empty() {
+        let [a, b, c, d, tail @ ..] = rest else {
+            return Err(invalid());
+        };
+        let (data, next) = tail
+            .split_at_checked(u16::from_be_bytes([*c, *d]) as usize)
+            .ok_or_else(invalid)?;
+        rest = next;
+        match u16::from_be_bytes([*a, *b]) {
+            43 if !version && data == [3, 4] => version = true,
+            51 if share.is_none() => share = Some(data),
+            44 if retry
+                && cookie.is_none()
+                && (3..=4098).contains(&data.len())
+                && u16::from_be_bytes([data[0], data[1]]) as usize == data.len() - 2 =>
+            {
+                cookie = Some(data)
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if !version {
+        return Err(invalid());
+    }
+    if retry {
+        let group = match share {
+            Some([hi, lo]) => Some(u16::from_be_bytes([*hi, *lo])),
+            None if cookie.is_some() => None,
+            _ => return Err(invalid()),
+        };
+        if !matches!(group, None | Some(X25519_GROUP | HYBRID_GROUP)) {
             return Err(invalid());
         }
-        while pos + 4 <= end {
-            let etype = u16::from_be_bytes([body[pos], body[pos + 1]]);
-            let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
-            pos += 4;
-            if pos + elen > end {
+        return Ok(Hello::Retry(Retry {
+            suite,
+            group,
+            cookie,
+        }));
+    }
+    let (ciphertext, key) = match share {
+        Some([0, 29, 0, 32, key @ ..]) => (None, key),
+        Some([0x11, 0xec, 4, 0x60, key @ ..]) if key.len() == 1120 => {
+            let (ct, pk) = key.split_at(1088);
+            (Some(ct.try_into().map_err(|_| invalid())?), pk)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Hello::Final(ParsedServerHello {
+        cipher_suite: suite,
+        ciphertext,
+        server_x25519_pub: key.try_into().map_err(|_| invalid())?,
+    }))
+}
+
+fn parse_server_hello(msg: &[u8]) -> io::Result<ParsedServerHello<'_>> {
+    match parse_hello(msg)? {
+        Hello::Final(sh) => Ok(sh),
+        Hello::Retry(_) => Err(invalid()),
+    }
+}
+
+const CCS: [u8; 6] = [20, 3, 3, 0, 1, 1];
+
+async fn read_hello(stream: &mut BoxStream, sid: &[u8], allow_ccs: bool) -> io::Result<Vec<u8>> {
+    let mut msg = Vec::new();
+    let mut ccs = allow_ccs;
+    loop {
+        let (kind, header, payload) = read_tls_record(stream).await?;
+        if ccs && msg.is_empty() && header == CCS[..5] && payload == [1] {
+            ccs = false;
+            continue;
+        }
+        if kind != 22 || payload.is_empty() || msg.len() + payload.len() > 16384 {
+            return Err(invalid());
+        }
+        msg.extend_from_slice(&payload);
+        if msg.len() >= 4 {
+            let size = u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize + 4;
+            if !(76..=16384).contains(&size) || msg.len() > size {
                 return Err(invalid());
             }
-            let edata = &body[pos..pos + elen];
-            if etype == 0x002b && edata == [3, 4] && !is_tls13 {
-                is_tls13 = true;
-            } else if etype == 0x0033 && elen >= 4 && server_pub.is_none() {
-                let grp = u16::from_be_bytes([edata[0], edata[1]]);
-                let klen = u16::from_be_bytes([edata[2], edata[3]]) as usize;
-                if elen != klen + 4 {
+            if msg.len() == size {
+                if &msg[39..71] != sid {
                     return Err(invalid());
                 }
-                let key = match (grp, klen) {
-                    (X25519_GROUP, 32) => &edata[4..],
-                    (HYBRID_GROUP, 1120) => {
-                        ciphertext = Some((&edata[4..1092]).try_into().map_err(|_| invalid())?);
-                        &edata[1092..]
-                    }
-                    _ => return Err(invalid()),
-                };
-                server_pub = Some(key.try_into().map_err(|_| invalid())?);
-            } else {
-                return Err(invalid());
+                return Ok(msg);
             }
-            pos += elen;
-        }
-        if pos != end {
-            return Err(invalid());
         }
     }
+}
 
-    let server_x25519_pub = server_pub.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            if is_tls13 {
-                "ServerHello missing key_share"
-            } else {
-                "server negotiated TLS 1.2 (not TLS 1.3)"
-            },
-        )
-    })?;
-    Ok(ParsedServerHello {
-        ciphertext,
-        cipher_suite,
-        server_x25519_pub,
-        is_tls13,
-    })
+async fn send_hello(stream: &mut BoxStream, msg: &[u8], retry: bool) -> io::Result<()> {
+    if msg.len() > 16384 {
+        return Err(invalid());
+    }
+    let mut wire = Vec::with_capacity(11 + msg.len());
+    if retry {
+        wire.extend_from_slice(&CCS);
+    }
+    wire.extend_from_slice(&[22, 3, if retry { 3 } else { 1 }]);
+    wire.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    wire.extend_from_slice(msg);
+    stream.write_all(&wire).await?;
+    stream.flush().await
 }
 
 fn shared_secret(
@@ -1193,7 +1279,7 @@ pub(crate) async fn connect(
     let eph_secret = Zeroizing::new(X25519Secret::random_from_rng(rand::thread_rng()));
     let eph_pub = X25519PublicKey::from(&*eph_secret);
 
-    let ch_msg = build_client_hello(
+    let mut template = build_client_hello(
         profile,
         sni,
         alpn,
@@ -1203,6 +1289,16 @@ pub(crate) async fn connect(
         &ek.as_bytes(),
     );
 
+    use crate::config::InitialKeyShare;
+    let initial = node.initial_key_share.map(|s| match s {
+        InitialKeyShare::X25519 => X25519_GROUP,
+        InitialKeyShare::X25519MlKem768 => HYBRID_GROUP,
+    });
+    let ch_msg = if initial.is_some() {
+        template.encode(initial, None)
+    } else {
+        std::mem::take(&mut template.bytes)
+    };
     #[cfg(feature = "reality")]
     let mut ch_msg = ch_msg;
     #[cfg(feature = "reality")]
@@ -1225,56 +1321,52 @@ pub(crate) async fn connect(
     };
     #[cfg(not(feature = "reality"))]
     let auth: Option<[u8; 32]> = None;
-    // Send ClientHello record (TLS 1.0 legacy record version 0x0301)
-    let mut ch_rec = Vec::with_capacity(5 + ch_msg.len());
-    ch_rec.extend_from_slice(&[
-        0x16,
-        0x03,
-        0x01,
-        ((ch_msg.len() >> 8) & 0xff) as u8,
-        (ch_msg.len() & 0xff) as u8,
-    ]);
-    ch_rec.extend_from_slice(&ch_msg);
-    stream.write_all(&ch_rec).await?;
-    stream.flush().await?;
-
-    // Assemble a fragmented ServerHello without accepting a second plaintext message.
-    let mut sh_payload = Vec::new();
-    loop {
-        let (kind, _, payload) = read_tls_record(&mut stream).await?;
-        if kind != 22 || payload.is_empty() {
+    send_hello(&mut stream, &ch_msg, false).await?;
+    let sid: [u8; 32] = ch_msg[39..71].try_into().map_err(|_| invalid())?;
+    let mut sh_payload = read_hello(&mut stream, &sid, false).await?;
+    let mut transcript = Vec::with_capacity(ch_msg.len() + sh_payload.len() + 2048);
+    let mut expected = initial;
+    let mut retry_suite = None;
+    if sh_payload[6..38] == HRR {
+        let Hello::Retry(retry) = parse_hello(&sh_payload)? else {
             return Err(invalid());
-        }
-        sh_payload.extend(payload);
-        if sh_payload.len() >= 4 {
-            let size =
-                u32::from_be_bytes([0, sh_payload[1], sh_payload[2], sh_payload[3]]) as usize + 4;
-            if size > 16384 || sh_payload.len() > size {
+        };
+        // RFC 8446 §4.2.8 forbids re-requesting a share already sent in CH1.
+        if let Some(group) = retry.group {
+            if initial.is_none() || initial == Some(group) {
                 return Err(invalid());
             }
-            if sh_payload.len() == size {
-                break;
-            }
+            expected = Some(group);
         }
+        let (_, hash) = CipherKind::from_suite(retry.suite).ok_or_else(invalid)?;
+        retry_suite = Some(retry.suite);
+        transcript.extend_from_slice(&[254, 0, 0, hash.len() as u8]);
+        transcript.extend_from_slice(&hash.digest(&ch_msg));
+        transcript.extend_from_slice(&sh_payload);
+        if initial.is_none() {
+            template.bytes = ch_msg;
+        }
+        let mut second = template.encode(expected, retry.cookie);
+        second[39..71].copy_from_slice(&sid);
+        send_hello(&mut stream, &second, true).await?;
+        transcript.extend_from_slice(&second);
+        sh_payload = read_hello(&mut stream, &sid, true).await?;
+    } else {
+        transcript.extend_from_slice(&ch_msg);
     }
-    let sh_msg = &sh_payload[..];
-    let sh = parse_server_hello(sh_msg)?;
-    if sh_msg.get(38..71) != ch_msg.get(38..71) {
+    drop(template);
+    let sh = parse_server_hello(&sh_payload)?;
+    let selected = if sh.ciphertext.is_some() {
+        HYBRID_GROUP
+    } else {
+        X25519_GROUP
+    };
+    if retry_suite.is_some_and(|s| s != sh.cipher_suite) || expected.is_some_and(|g| g != selected)
+    {
         return Err(invalid());
     }
-    if !sh.is_tls13 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "server negotiated TLS 1.2 (not TLS 1.3)",
-        ));
-    }
-    let (cipher_kind, hash_alg) = CipherKind::from_suite(sh.cipher_suite).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("unsupported TLS 1.3 cipher 0x{:04x}", sh.cipher_suite),
-        )
-    })?;
-
+    transcript.extend_from_slice(&sh_payload);
+    let (cipher_kind, hash_alg) = CipherKind::from_suite(sh.cipher_suite).ok_or_else(invalid)?;
     // RFC 8446 §7.1 TLS 1.3 Key Schedule
     let zeros = vec![0u8; hash_alg.len()];
     let empty_hash = hash_alg.digest(&[]);
@@ -1284,9 +1376,6 @@ pub(crate) async fn connect(
     drop((dk, eph_secret));
     let handshake_secret = Zeroizing::new(hash_alg.hkdf_extract(&derived1, &shared));
     drop(shared);
-    let mut transcript = Vec::with_capacity(ch_msg.len() + sh_msg.len() + 2048);
-    transcript.extend_from_slice(&ch_msg);
-    transcript.extend_from_slice(sh_msg);
     let ch_sh_hash = hash_alg.digest(&transcript);
 
     let c_hs_secret =
@@ -1409,7 +1498,9 @@ pub(crate) async fn connect(
     let c_fin_rec = hs_write.encrypt_record(0x16, &c_fin_msg)?;
 
     let mut wire = Vec::with_capacity(6 + c_fin_rec.len());
-    wire.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+    if retry_suite.is_none() {
+        wire.extend_from_slice(&CCS);
+    }
     wire.extend_from_slice(&c_fin_rec);
     stream.write_all(&wire).await?;
     stream.flush().await?;
@@ -1463,7 +1554,8 @@ mod tests {
             &dummy_sid,
             client_pub.as_bytes(),
             &MlKem768::generate(&mut rand::thread_rng()).1.as_bytes(),
-        );
+        )
+        .bytes;
         // Verify SessionId offset is strictly 39..71 (byte 38 = len 32)
         assert_eq!(ch[0], 0x01);
         assert_eq!(ch[38], 32);
@@ -1613,7 +1705,8 @@ mod negotiation {
                 &[2; 32],
                 pk.as_bytes(),
                 &ek.as_bytes(),
-            );
+            )
+            .bytes;
             let start = ch
                 .windows(4)
                 .position(|s| s == [0x11, 0xec, 4, 192])
@@ -1671,8 +1764,11 @@ mod negotiation {
             msg[6..38].copy_from_slice(&HRR);
             assert_eq!(
                 parse_server_hello(&msg).err().unwrap().kind(),
-                io::ErrorKind::Unsupported
+                io::ErrorKind::InvalidData
             );
         }
     }
 }
+
+#[cfg(test)]
+mod hrr;

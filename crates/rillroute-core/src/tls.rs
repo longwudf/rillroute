@@ -301,3 +301,10 @@ pub fn build_quic_tls_config(
     cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
     Ok(Arc::new(cfg))
 }
+
+// Public, deterministic loopback fixture shared by TLS tests.
+#[cfg(all(test, any(feature = "dns", feature = "reality", feature = "vision")))]
+pub(crate) mod test_identity {
+    pub(crate) const CERT:&str="MIH/MIGyoAMCAQICAREwBQYDK2VwMBkxFzAVBgNVBAMMDm9yaWdpbi5leGFtcGxlMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTkwMTAxMDAwMDAwWjAZMRcwFQYDVQQDDA5vcmlnaW4uZXhhbXBsZTAqMAUGAytlcAMhAGa+fjMsekUzMr2dCn99sFX1xe8aBq2mbZizn7aBDEc6ox0wGzAZBgNVHREEEjAQgg5vcmlnaW4uZXhhbXBsZTAFBgMrZXADQQDQkRC4YZpAtmXvkznsVSBnXh3zYVr2JF6L8iQT1Kybc003HFD4Eel9CkVE3NYV4KIXILbgfj49m7FKLMU/MVMI";
+    pub(crate) const KEY: &str = "MC4CAQAwBQYDK2VwBCIEIAsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsL";
+}

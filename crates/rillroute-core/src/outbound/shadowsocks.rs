@@ -350,6 +350,13 @@ impl SsAeadStream {
         }
         Poll::Ready(Ok(()))
     }
+    fn open_chunk(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        let ct = self.read_raw.split_to(len);
+        let plain = self.dec.as_ref().unwrap().open(&self.dec_nonce, &ct)?;
+        inc_nonce(&mut self.dec_nonce);
+        Ok(plain)
+    }
+
     fn try_decrypt(&mut self) -> io::Result<()> {
         if self.dec.is_none() {
             let slen = self.kind.salt_len();
@@ -368,9 +375,7 @@ impl SsAeadStream {
             if self.read_raw.len() < hdr_ct_len {
                 return Ok(());
             }
-            let ct = self.read_raw.split_to(hdr_ct_len);
-            let plain = self.dec.as_ref().unwrap().open(&self.dec_nonce, &ct)?;
-            inc_nonce(&mut self.dec_nonce);
+            let plain = self.open_chunk(hdr_ct_len)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid local clock"))?
@@ -387,19 +392,21 @@ impl SsAeadStream {
                 if self.read_raw.len() < clen + 16 {
                     return Ok(());
                 }
-                let ct = self.read_raw.split_to(clen + 16);
-                let plain = self.dec.as_ref().unwrap().open(&self.dec_nonce, &ct)?;
-                inc_nonce(&mut self.dec_nonce);
+                let plain = self.open_chunk(clen + 16)?;
                 self.read_plain.extend_from_slice(&plain);
                 self.expected_chunk_len = None;
             } else {
                 if self.read_raw.len() < 2 + 16 {
                     return Ok(());
                 }
-                let ct = self.read_raw.split_to(2 + 16);
-                let plain = self.dec.as_ref().unwrap().open(&self.dec_nonce, &ct)?;
-                inc_nonce(&mut self.dec_nonce);
-                let clen = (u16::from_be_bytes([plain[0], plain[1]]) & 0x3fff) as usize;
+                let plain = self.open_chunk(2 + 16)?;
+                // SS-2022 uses all 16 length bits. Only legacy AEAD reserves the top two.
+                let mask = if self.kind.is_2022() {
+                    u16::MAX
+                } else {
+                    0x3fff
+                };
+                let clen = (u16::from_be_bytes([plain[0], plain[1]]) & mask) as usize;
                 self.expected_chunk_len = Some(clen);
             }
         }
@@ -510,6 +517,39 @@ mod tcp_regression {
         h.extend(salt);
         h.extend(n.to_be_bytes());
         h
+    }
+
+    #[tokio::test]
+    async fn ss2022_full_width_chunk() {
+        let (inner, mut peer) = duplex(70000);
+        let mut client = stream(Box::new(inner), &[4; 16], &[5; 16]);
+        let srv = [6; 16];
+        let codec = AeadBox::new(
+            client.kind,
+            &derive_subkey(client.kind, &client.master_key, &srv),
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut nonce = [0; 12];
+        let mut wire = srv.to_vec();
+        let body = vec![23; 65535];
+        for part in [
+            header(now, &client.req_salt, 1),
+            vec![1],
+            65535u16.to_be_bytes().to_vec(),
+            body.clone(),
+        ] {
+            wire.extend(codec.seal(&nonce, &part));
+            inc_nonce(&mut nonce);
+        }
+        peer.write_all(&wire).await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 1);
+        let mut actual = Vec::new();
+        client.read_to_end(&mut actual).await.unwrap();
+        assert_eq!(actual, body);
     }
 
     #[test]

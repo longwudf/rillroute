@@ -45,8 +45,20 @@ pub enum RulePreset {
     Custom,
 }
 
+/// Restrict the initial TLS share without removing either supported group.
+#[cfg(any(feature = "reality", feature = "vision"))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum InitialKeyShare {
+    X25519,
+    X25519MlKem768,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Node {
+    #[cfg(any(feature = "reality", feature = "vision"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_key_share: Option<InitialKeyShare>,
     #[cfg(feature = "wireguard")]
     #[serde(skip)]
     pub wireguard: Option<crate::outbound::wireguard::Options>,
