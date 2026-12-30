@@ -1,9 +1,11 @@
 use crate::config::{AppConfig, CustomRule, RulePreset, RunMode};
 use crate::geosite::{self, is_telegram_domain, is_telegram_ip, match_geoip};
+use crate::host::GeoIpMatcher;
 use crate::netutil::{is_public_ip, normalize_mac};
 use regex_lite::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct IpNet {
@@ -104,6 +106,7 @@ pub enum CompiledMatcher {
     DomainRegex(Regex),
     GeoSite(String),
     GeoIp(String),
+    HostGeoIp(String, Arc<dyn GeoIpMatcher>),
     IpCidr(IpNet),
     DstPort(u16, u16),
     SrcIpCidr(IpNet),
@@ -189,6 +192,8 @@ impl CompiledRule {
             CompiledMatcher::GeoSite(set) => {
                 !domain.is_empty() && geosite::catalog().has(set, domain)
             }
+            CompiledMatcher::HostGeoIp(code, m) => dst_ip
+                .is_some_and(|ip| m.matches(code, ip).unwrap_or_else(|| match_geoip(code, ip))),
             CompiledMatcher::GeoIp(code) => dst_ip.map(|ip| match_geoip(code, ip)).unwrap_or(false),
             CompiledMatcher::IpCidr(net) => dst_ip.map(|ip| net.contains(ip)).unwrap_or(false),
             CompiledMatcher::DstPort(lo, hi) => dst_port >= *lo && dst_port <= *hi,
@@ -227,6 +232,7 @@ pub struct RouteDecision {
 
 #[derive(Clone)]
 pub struct RuleEngine {
+    geo: Option<Arc<dyn GeoIpMatcher>>,
     pub standard: bool,
     pub(crate) enabled: bool,
     pub mode: RunMode,
@@ -305,6 +311,21 @@ const COMPAT_DIRECT: &[&str] = &[
 ];
 
 impl RuleEngine {
+    pub(crate) fn with_geo(mut self, geo: Option<Arc<dyn GeoIpMatcher>>) -> Self {
+        if let Some(m) = &geo {
+            for r in self
+                .custom_rules
+                .iter_mut()
+                .chain(self.providers.values_mut().flat_map(|p| &mut p.classical))
+            {
+                if let CompiledMatcher::GeoIp(code) = &r.matcher {
+                    r.matcher = CompiledMatcher::HostGeoIp(code.clone(), m.clone());
+                }
+            }
+        }
+        self.geo = geo;
+        self
+    }
     pub fn compile(cfg: &AppConfig, providers: HashMap<String, RuleProviderData>) -> Self {
         let mut extra_proxy_exact = HashSet::new();
         let mut extra_proxy_suffix = HashSet::new();
@@ -338,6 +359,7 @@ impl RuleEngine {
             .filter_map(|s| IpNet::parse(s))
             .collect();
         Self {
+            geo: None,
             standard: cfg.standard,
             enabled: cfg.enabled,
             mode: cfg.mode,
@@ -572,7 +594,13 @@ impl RuleEngine {
 
         // Fallback for direct IP connections (e.g. Mixed Port direct IP)
         if let Some(ip) = dst_ip {
-            if self.preset == RulePreset::BypassCn && !match_geoip("CN", ip) {
+            if self.preset == RulePreset::BypassCn
+                && !self
+                    .geo
+                    .as_ref()
+                    .and_then(|m| m.matches("CN", ip))
+                    .unwrap_or_else(|| match_geoip("CN", ip))
+            {
                 return decision(&self.default_group, "GEOIP,!CN");
             }
         }

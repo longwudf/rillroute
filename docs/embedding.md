@@ -38,3 +38,12 @@ Web UI、认证策略、进程信号和控制器属于宿主。Core 不会自行
 `cargo run --locked -p router-embed` 运行[路由器集成示例](../examples/router-embed)。示例不需要 YAML，可随最小核心构建。回调不得同步执行耗时查询或阻塞写入。更新配置前先保留宿主原始 YAML，尤其是不会通过 JSON 序列化的设备与密钥字段。设备变更需要重启时，reload 会保留旧实例。
 
 启用 tun 时可调用 `EngineBuilder::tun_device` 注入宿主 IP 设备。每次 read 和 write 对应完整 IP 报文，read 必须支持取消。设备在引擎关闭时释放。参阅 [TUN 平台边界](tun.md)。
+
+## 宿主运维与数据接口
+
+- `handle.listener_health().await` 返回以 `(Listener, SocketAddr)` 为键的布尔快照。DNS 的 TCP、UDP 探针均需成功。每个探针最长等待一秒，探测期间不持有监听器表锁。TUN 任务与定时任务仍由 `healthy()` 汇总。
+- 启用 `dns` 后，`handle.dns_stats()` 返回 `hits_proxy`、`hits_direct`、`cache_hits`、`retries_tcp`、`failures`、`cache_len`、`fake_pool_len`。计数器分别读取，统计范围是内置 DNS 服务，不包含节点自举。缓存和地址池长度为采样时的条目数。
+- 使用 `EngineBuilder::ca_pem` 安装私有 CA。可用 `handle.with_roots(sub::fetch_https(url, &opts, upstream, None)).await` 或 `handle.with_roots(outbound::probe_outbound(node, url)).await` 复用该实例的信任库。作用域限当前 Future，另行启动的任务需要单独包裹。
+- 实现 `host::GeoIpMatcher` 并将共享实例交给 `EngineBuilder::geo_ip_matcher`。在启动前读入地址索引，匹配时只查内存。对 CN 返回 `Some(index.contains(ip))`，包括明确的 `Some(false)`。返回 `None` 才会查询内置数据。该钩子随引擎保留，规则集更新和配置重载会重新绑定。
+
+订阅可通过 `sub::parse_subscription_content` 同步解析。含 HTTPS 节点提供器时，在引擎 CA 作用域内调用 `sub::parse_with_providers(&raw, upstream, None)`。自动订阅更新使用同一路径。只接受一层展开、最多 32 个提供器、合计 2 MiB、512 个节点，子请求使用独立默认下载选项，不转发父订阅凭据。提供器返回 YAML 的 proxies 列表，展开后的节点沿用父来源策略。远端订阅不能指定读取本机文件。

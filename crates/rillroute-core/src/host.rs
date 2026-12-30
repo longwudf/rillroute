@@ -44,3 +44,9 @@ pub trait ProviderCache: Send + Sync {
         text: &str,
     ) -> std::io::Result<()>;
 }
+
+/// Return Some(false) for a definitive miss. None delegates to built-in data.
+/// Called on the routing path, so implementations must never block.
+pub trait GeoIpMatcher: Send + Sync + std::fmt::Debug {
+    fn matches(&self, code: &str, ip: IpAddr) -> Option<bool>;
+}

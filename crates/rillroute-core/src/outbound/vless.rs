@@ -1,7 +1,7 @@
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
 use crate::netutil::TargetAddr;
-use crate::transport::{apply_transport, BoxStream};
+use crate::transport::{apply_initial, BoxStream};
 use bytes::{Buf, BytesMut};
 use std::io;
 use std::net::SocketAddr;
@@ -186,19 +186,22 @@ impl VlessOutbound {
                             command == 1,
                         )) as BoxStream);
                     }
+                    let mut outer = outer;
+                    outer.write_all(&hdr).await?;
                     Box::new(outer) as BoxStream
                 }
                 _ => {
-                    apply_transport(
+                    apply_initial(
                         base,
                         &self.node,
                         self.ctx.pinned_sha256.as_deref(),
                         self.ctx.skip_verify,
+                        &hdr,
                     )
                     .await?
                 }
             };
-            stream.write_all(&hdr).await?;
+
             stream.flush().await?;
 
             Ok(Box::new(VlessStream {

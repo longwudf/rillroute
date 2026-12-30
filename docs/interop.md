@@ -9,7 +9,9 @@ sh scripts/interop/run.sh target/x86_64-unknown-linux-musl/release/rillroute
 
 首次准备需要联网下载对端归档及容器工具。脚本固定对端版本和 SHA-256，运行期关闭容器网络，只向独立网络命名空间授予 NET_ADMIN，在 lo 上添加仅容器内部有效的测试地址。没有外部路由。凭据、UUID、X25519 密钥、临时 CA 和服务证书在 tmpfs 中生成，容器退出后销毁。测试工具不链接进 Rust 产物。
 
-## v0.6.1 验证范围
+## v0.7.0 验证范围
+
+以下 14 项在隔离网络中运行。另有 Rust 回环测试覆盖 WS 首包、HTTPUpgrade 与来源 DNS。这些新增功能尚未在外部服务端矩阵中逐一验证。
 
 | 项目 | 对端 | 实测结果 |
 | --- | --- | --- |

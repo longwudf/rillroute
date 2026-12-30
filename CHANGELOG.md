@@ -1,5 +1,13 @@
 # RillRoute 版本记录
 
+## v0.7.0
+
+- 节点解析按订阅来源保存 DNS 策略，支持字符串、上游列表、通配符、私有 DNS 和独立自举。节点域名的解析结果仍须通过公网地址检查。
+- 宿主可读取 DNS 与 Fake-IP 计数、逐监听器健康状态，在引擎 CA 作用域内执行请求，并为自定义规则、classical 规则集和国内 IP 预设注入精确 GeoIP 匹配。
+- 增加 WebSocket Early Data 与 HTTPUpgrade。两者通过本地双向回环和异常响应测试。
+- 无原生 64 位原子的目标使用 portable-atomic，CI 检查大端和小端 MIPS 默认配置。发布架构保持不变。
+- 嵌入方升级前请检查[迁移说明](docs/migration.md)中的结构体新增字段及提供器边界。
+
 ## v0.6.1
 
 - REALITY 与 Vision 外层 TLS 1.3 支持单次 HelloRetryRequest、cookie 和两种密钥交换组。默认双份额协商保持不变。可选节点字段 `initial-key-share` 控制首次发送的份额。

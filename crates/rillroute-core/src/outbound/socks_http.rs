@@ -381,6 +381,7 @@ mod boundary_tests {
 
     fn ctx() -> DialContext {
         DialContext {
+            nameserver_policy: Default::default(),
             upstream_dns: "127.0.0.1:1".parse().unwrap(),
             family: "ipv4_only".into(),
             pinned_sha256: None,

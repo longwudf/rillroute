@@ -27,6 +27,7 @@ pub mod transport;
 pub mod tun;
 #[cfg(feature = "udp")]
 pub mod udp;
+mod upstream;
 #[cfg(feature = "yaml")]
 mod yaml;
 pub use config::AppConfig as Config;

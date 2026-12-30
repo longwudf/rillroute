@@ -269,9 +269,12 @@ mod original {
 #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]
 pub use original::get_original_dst;
 
-#[cfg(any(feature = "yaml", feature = "dns"))]
+#[cfg(feature = "yaml")]
 pub(crate) fn dot_addr(s: &str) -> Option<(&str, u16)> {
-    let raw = s.strip_prefix("tls://")?;
+    let (host, port) = dns_address(s.strip_prefix("tls://")?, 853)?;
+    (!host.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))).then_some((host, port))
+}
+pub(crate) fn dns_address(raw: &str, default: u16) -> Option<(&str, u16)> {
     if raw.contains(['/', '?', '#', '@']) || raw.ends_with(':') {
         return None;
     }
@@ -281,23 +284,19 @@ pub(crate) fn dot_addr(s: &str) -> Option<(&str, u16)> {
         (
             ip,
             if tail.is_empty() {
-                853
+                default
             } else {
                 tail.strip_prefix(':')?.parse().ok()?
             },
         )
     } else if raw.parse::<Ipv6Addr>().is_ok() {
-        (raw, 853)
+        (raw, default)
     } else if let Some((h, p)) = raw.split_once(':') {
         (h, p.parse().ok()?)
     } else {
-        (raw, 853)
+        (raw, default)
     };
-    if port == 0
-        || host.is_empty()
-        || rustls::pki_types::ServerName::try_from(host).is_err()
-        || host.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))
-    {
+    if port == 0 || host.is_empty() || rustls::pki_types::ServerName::try_from(host).is_err() {
         return None;
     }
     Some((host, port))
@@ -485,6 +484,13 @@ pub async fn dial_tcp_resolved(
     require_public: bool,
 ) -> io::Result<(TcpStream, SocketAddr)> {
     let ips = resolve_host_ips(host, upstream_dns, family).await?;
+    connect_ips(ips, port, require_public).await
+}
+pub(crate) async fn connect_ips(
+    ips: Vec<IpAddr>,
+    port: u16,
+    require_public: bool,
+) -> io::Result<(TcpStream, SocketAddr)> {
     let mut last_err = io::Error::new(io::ErrorKind::PermissionDenied, "没有可用的公网 IP 地址");
     for ip in ips {
         if require_public && !is_public_ip(ip) {

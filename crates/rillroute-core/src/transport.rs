@@ -42,20 +42,50 @@ pub struct WsStream {
 
 impl WsStream {
     pub async fn connect(
-        mut stream: BoxStream,
+        stream: BoxStream,
         host: &str,
         path: &str,
         headers: &HashMap<String, String>,
     ) -> io::Result<Self> {
+        Self::upgrade(stream, host, path, headers, false).await
+    }
+    async fn upgrade(
+        mut stream: BoxStream,
+        host: &str,
+        path: &str,
+        headers: &HashMap<String, String>,
+        raw: bool,
+    ) -> io::Result<Self> {
+        let path = if path.is_empty() { "/" } else { path };
+        if !path.starts_with('/')
+            || path.bytes().any(|b| b <= 32 || b == 127)
+            || host.is_empty()
+            || http::HeaderValue::from_str(host).is_err()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut key_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut key_bytes);
         let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
 
-        let req_path = if path.is_empty() { "/" } else { path };
         let mut req = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         );
+        if !raw {
+            req.push_str(&format!(
+                "Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+            ))
+        }
         for (k, v) in headers {
+            if http::HeaderName::from_bytes(k.as_bytes()).is_err()
+                || http::HeaderValue::from_str(v).is_err()
+                || matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "content-length" | "transfer-encoding"
+                )
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
             if !k.eq_ignore_ascii_case("host")
                 && !k.eq_ignore_ascii_case("upgrade")
                 && !k.eq_ignore_ascii_case("connection")
@@ -101,22 +131,33 @@ impl WsStream {
             ));
         }
 
-        let mut sha = Sha1::new();
-        sha.update(ws_key.as_bytes());
-        sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let expected_accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
-        let mut accept = header_str.lines().skip(1).filter_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case("Sec-WebSocket-Accept")
-                .then_some(value.trim_matches([' ', '\t']))
-        });
-        if accept.next() != Some(expected_accept.as_str()) || accept.next().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid WS accept header",
-            ));
+        for (key, token) in [("Upgrade", "websocket"), ("Connection", "upgrade")] {
+            if !header_str.lines().skip(1).any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case(key)
+                        && v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+                })
+            }) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
-
+        if !raw {
+            let mut sha = Sha1::new();
+            sha.update(ws_key.as_bytes());
+            sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let expected_accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+            let mut accept = header_str.lines().skip(1).filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("Sec-WebSocket-Accept")
+                    .then_some(value.trim_matches([' ', '\t']))
+            });
+            if accept.next() != Some(expected_accept.as_str()) || accept.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid WS accept header",
+                ));
+            }
+        }
         let leftover = resp_buf.split_off(header_end);
         Ok(Self {
             inner: stream,
@@ -514,10 +555,71 @@ impl AsyncWrite for H2Stream {
 
 /// Apply node transport layers (TLS + WS / H2 / gRPC / XHTTP) on top of a base stream.
 pub async fn apply_transport(
+    stream: BoxStream,
+    node: &crate::config::Node,
+    pinned_sha256: Option<&str>,
+    skip_verify: bool,
+) -> io::Result<BoxStream> {
+    apply_initial(stream, node, pinned_sha256, skip_verify, &[]).await
+}
+
+pub(crate) fn ws_options(node: &crate::config::Node) -> io::Result<(String, usize, &str)> {
+    let path = node
+        .ws_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/");
+    let mut max = usize::from(node.max_early_data);
+    let mut clean = path.to_owned();
+    if let Some((base, query)) = path.split_once('?') {
+        let mut rest = vec![];
+        for kv in query.split('&') {
+            if let Some(v) = kv.strip_prefix("ed=") {
+                max = v.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+            } else {
+                rest.push(kv)
+            }
+        }
+        clean = base.to_owned();
+        if !rest.is_empty() {
+            clean.push('?');
+            clean.push_str(&rest.join("&"))
+        }
+    }
+    let header = node
+        .early_data_header_name
+        .as_deref()
+        .unwrap_or("Sec-WebSocket-Protocol");
+    if max > 8192
+        || !clean.starts_with('/')
+        || clean.bytes().any(|b| b <= 32 || b == 127)
+        || (max != 0 && node.network.as_deref() == Some("httpupgrade"))
+        || http::HeaderName::from_bytes(header.as_bytes()).is_err()
+        || matches!(
+            header.to_ascii_lowercase().as_str(),
+            "host"
+                | "connection"
+                | "upgrade"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "content-length"
+                | "transfer-encoding"
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebSocket early data settings",
+        ));
+    }
+    Ok((clean, max, header))
+}
+
+pub(crate) async fn apply_initial(
     mut stream: BoxStream,
     node: &crate::config::Node,
     pinned_sha256: Option<&str>,
     skip_verify: bool,
+    mut initial: &[u8],
 ) -> io::Result<BoxStream> {
     let net = node.network.as_deref().unwrap_or("tcp");
     let use_tls = node.tls || matches!(node.kind.as_str(), "trojan" | "anytls");
@@ -527,7 +629,7 @@ pub async fn apply_transport(
         if alpn.is_empty() {
             match net {
                 "grpc" | "h2" | "xhttp" => alpn.push("h2".to_string()),
-                "ws" => alpn.push("http/1.1".to_string()),
+                "ws" | "httpupgrade" => alpn.push("http/1.1".to_string()),
                 _ => {}
             }
         }
@@ -541,16 +643,33 @@ pub async fn apply_transport(
         .await?;
     }
 
-    match net {
-        "ws" => {
+    let mut output: BoxStream = match net {
+        "ws" | "httpupgrade" => {
             let host = node
                 .ws_host
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| node.sni_or_server());
-            let path = node.ws_path.as_deref().unwrap_or("/");
-            let ws = WsStream::connect(stream, host, path, &node.headers).await?;
-            Ok(Box::new(ws))
+            let (path, max, header) = ws_options(node)?;
+            if net == "httpupgrade" {
+                let raw = WsStream::upgrade(stream, host, &path, &node.headers, true).await?;
+                Box::new(crate::netutil::PrefixedStream::new(
+                    raw.inner,
+                    raw.read_buf.to_vec(),
+                ))
+            } else if max > 0 && !initial.is_empty() {
+                let (first, rest) = initial.split_at(initial.len().min(max));
+                initial = rest;
+                let mut headers = node.headers.clone();
+                headers.retain(|k, _| !k.eq_ignore_ascii_case(header));
+                headers.insert(
+                    header.to_owned(),
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(first),
+                );
+                Box::new(WsStream::connect(stream, host, &path, &headers).await?)
+            } else {
+                Box::new(WsStream::connect(stream, host, &path, &node.headers).await?)
+            }
         }
         "grpc" => {
             let svc = node
@@ -570,7 +689,7 @@ pub async fn apply_transport(
                 true,
             )
             .await?;
-            Ok(Box::new(h2s))
+            Box::new(h2s)
         }
         "h2" | "http" => {
             let host = node
@@ -589,7 +708,7 @@ pub async fn apply_transport(
                 false,
             )
             .await?;
-            Ok(Box::new(h2s))
+            Box::new(h2s)
         }
         "xhttp" => {
             let host = node
@@ -608,10 +727,12 @@ pub async fn apply_transport(
                 false,
             )
             .await?;
-            Ok(Box::new(h2s))
+            Box::new(h2s)
         }
-        _ => Ok(stream),
-    }
+        _ => stream,
+    };
+    output.write_all(initial).await?;
+    Ok(output)
 }
 
 /// Simple-OBFS HTTP disguise for Shadowsocks (`plugin: obfs`, `mode: http`).
@@ -744,6 +865,64 @@ mod audit_transport_tests {
         peer.write_all(resp.as_bytes()).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn early_data_and_upgrade() {
+        for raw in [false, true] {
+            let (io, mut peer) = tokio::io::duplex(1024);
+            let server = tokio::spawn(async move {
+                let mut header = vec![];
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(peer.read_u8().await.unwrap())
+                }
+                let req = String::from_utf8(header).unwrap();
+                assert!(req.starts_with("GET /x?a=b HTTP/1.1\r\n"));
+                let mut response="HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: WebSocket\r\n".to_owned();
+                if !raw {
+                    assert!(req.contains("Sec-WebSocket-Protocol: -_8\r\n"));
+                    let key = req
+                        .lines()
+                        .find_map(|s| s.strip_prefix("Sec-WebSocket-Key: "))
+                        .unwrap();
+                    response.push_str(&format!("Sec-WebSocket-Accept: {}\r\n", accepted(key)));
+                }
+                let mut bytes = format!("{response}\r\n").into_bytes();
+                if !raw {
+                    bytes.extend([0x82, 2])
+                }
+                bytes.extend(b"ok");
+                peer.write_all(&bytes).await.unwrap();
+                if raw {
+                    assert_eq!(peer.read_u32().await.unwrap(), 0xfbff4142)
+                } else {
+                    assert_eq!(peer.read_u16().await.unwrap(), 0x8282);
+                    let mask = peer.read_u32().await.unwrap();
+                    assert_eq!(
+                        peer.read_u16().await.unwrap() ^ ((mask >> 16) as u16),
+                        0x4142
+                    );
+                }
+            });
+            let node = crate::config::Node {
+                network: Some(if raw { "httpupgrade" } else { "ws" }.into()),
+                server: "test.example".into(),
+                ws_path: Some(if raw { "/x?a=b" } else { "/x?ed=2&a=b" }.into()),
+                ..Default::default()
+            };
+            let mut stream = apply_initial(Box::new(io), &node, None, false, b"\xfb\xffAB")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.read_u16().await.unwrap(), 0x6f6b);
+            server.await.unwrap();
+            let (io, mut peer) = tokio::io::duplex(1024);
+            peer.write_all(b"HTTP/1.1 101 OK\r\nConnection: upgrade\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(apply_initial(Box::new(io), &node, None, false, b"bad")
+                .await
+                .is_err());
+        }
+    }
     #[tokio::test]
     async fn ws_handshake_and_partial_write_preserve_frame() {
         // 9 bytes of transport capacity forces multiple partial writes and wakeups.

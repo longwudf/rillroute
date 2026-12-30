@@ -1,8 +1,9 @@
 use crate::atomic::AtomicU64;
 use crate::config::{DnsConfig, RunMode};
-use crate::netutil::{dial_tcp_resolved, recv_dns_udp, skip_dns_name};
+use crate::netutil::skip_dns_name;
 use crate::rules::{is_private_domain, match_wildcard, RuleEngine};
-use crate::transport::wrap_tls;
+#[cfg(test)]
+use crate::upstream::{dot_exchange, forward_tcp_dns, read_doh_response};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -10,7 +11,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(test)]
+use tokio::net::TcpStream;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 
 pub const FAKE_POOL_TARGET: usize = 4096;
@@ -160,6 +163,17 @@ struct DnsPolicy {
     rules: Arc<RuleEngine>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DnsStats {
+    pub hits_proxy: u64,
+    pub hits_direct: u64,
+    pub cache_hits: u64,
+    pub retries_tcp: u64,
+    pub failures: u64,
+    pub cache_len: usize,
+    pub fake_pool_len: usize,
+}
+
 pub struct DnsServerState {
     pub upstream_dns: SocketAddr,
     policy: watch::Sender<Arc<DnsPolicy>>,
@@ -173,6 +187,17 @@ pub struct DnsServerState {
 }
 
 impl DnsServerState {
+    pub fn stats(&self) -> DnsStats {
+        DnsStats {
+            hits_proxy: self.hits_proxy.load(Ordering::Relaxed),
+            hits_direct: self.hits_direct.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            retries_tcp: self.retries_tcp.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            cache_len: self.cache_len(),
+            fake_pool_len: self.fake_pool.lock().unwrap().len(),
+        }
+    }
     pub fn new(upstream_dns: SocketAddr, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) -> Self {
         Self {
             upstream_dns,
@@ -358,7 +383,7 @@ impl DnsServerState {
             .map(|(_, u)| u.clone());
 
         let resp = if let Some(u) = policy_upstream {
-            self.forward_spec(&u, req).await
+            self.upstream().query(&u, req).await
         } else {
             let mut reply = None;
             for u in dns_cfg
@@ -366,14 +391,18 @@ impl DnsServerState {
                 .iter()
                 .chain(&dns_cfg.fallback_upstreams)
             {
-                if let Ok(r) = self.forward_spec(u, req).await {
+                if let Ok(r) = self.upstream().query(u, req).await {
                     reply = Some(r);
                     break;
                 }
             }
             match reply {
                 Some(r) => Ok(r),
-                None => self.forward_udp_tcp(self.upstream_dns, req).await,
+                None => {
+                    self.upstream()
+                        .forward_udp_tcp(self.upstream_dns, req)
+                        .await
+                }
             }
         };
         match resp {
@@ -415,167 +444,14 @@ impl DnsServerState {
         }
     }
 
-    async fn forward_spec(&self, spec: &str, req: &[u8]) -> io::Result<Vec<u8>> {
-        let s = spec.trim();
-        if s.starts_with("tls://") {
-            let (host, port) = crate::netutil::dot_addr(s).ok_or(io::ErrorKind::InvalidInput)?;
-            return tokio::time::timeout(Duration::from_secs(8), async {
-                let (tcp, _) =
-                    dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
-                dot_exchange(tcp, host, req).await
-            })
-            .await?;
+    fn upstream(&self) -> crate::upstream::Resolver<'_> {
+        crate::upstream::Resolver {
+            bootstrap: self.upstream_dns,
+            retries: Some(&self.retries_tcp),
+            node: false,
         }
-        if s.starts_with("https://") {
-            return self.forward_doh(s, req).await;
-        }
-        let addr_str = s
-            .strip_prefix("udp://")
-            .or_else(|| s.strip_prefix("tcp://"))
-            .unwrap_or(s);
-        let sa: SocketAddr = if let Ok(ip) = addr_str.parse::<IpAddr>() {
-            SocketAddr::new(ip, 53)
-        } else if addr_str.contains(':') {
-            addr_str
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad dns addr"))?
-        } else {
-            SocketAddr::new(
-                addr_str
-                    .parse()
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad dns ip"))?,
-                53,
-            )
-        };
-        if s.starts_with("tcp://") {
-            return forward_tcp_dns(sa, req).await;
-        }
-        self.forward_udp_tcp(sa, req).await
-    }
-
-    async fn forward_doh(&self, url_str: &str, req: &[u8]) -> io::Result<Vec<u8>> {
-        let u = url::Url::parse(url_str)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad doh url"))?;
-        let host = u
-            .host_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no doh host"))?;
-        let port = u.port().unwrap_or(443);
-        let path = &u[url::Position::BeforePath..url::Position::AfterQuery];
-        let (tcp, _) = dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
-        let mut tls = wrap_tls(Box::new(tcp), host, &["http/1.1".to_string()], None, false).await?;
-        let http_req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            req.len()
-        );
-        tls.write_all(http_req.as_bytes()).await?;
-        tls.write_all(req).await?;
-        tls.flush().await?;
-
-        read_doh_response(tls).await
-    }
-
-    async fn forward_udp_tcp(&self, server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
-        let bind = if server.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        };
-        let sock = UdpSocket::bind(bind).await?;
-        sock.send_to(req, server).await?;
-        let mut buf = vec![0u8; 4096];
-        let id = req.get(..2).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "missing DNS transaction ID")
-        })?;
-        let n = recv_dns_udp(&sock, server, u16::from_be_bytes([id[0], id[1]]), &mut buf).await?;
-        buf.truncate(n);
-        // Check TC (truncated) bit; retry over TCP if set
-        if buf.len() >= 12 && (buf[2] & 0x02) != 0 {
-            self.retries_tcp.fetch_add(1, Ordering::Relaxed);
-            if let Ok(tcp_ans) = forward_tcp_dns(server, req).await {
-                return Ok(tcp_ans);
-            }
-        }
-        Ok(buf)
     }
 }
-
-async fn read_doh_response(reader: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    const LIMIT: usize = 64 * 1024;
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DoH response");
-    let mut buf = Vec::with_capacity(1024);
-    tokio::time::timeout(
-        Duration::from_secs(4),
-        reader.take((LIMIT + 1) as u64).read_to_end(&mut buf),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh timeout"))??;
-    if buf.len() > LIMIT {
-        return Err(invalid());
-    }
-    let pos = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(invalid)?;
-    let mut lines = std::str::from_utf8(&buf[..pos])
-        .map_err(|_| invalid())?
-        .split("\r\n");
-    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
-    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
-        return Err(invalid());
-    }
-    let body = &buf[pos + 4..];
-    let mut length = None;
-    for line in lines {
-        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        let key = http::HeaderName::from_bytes(key.as_bytes()).map_err(|_| invalid())?;
-        if key == http::header::TRANSFER_ENCODING {
-            // The wire framing is not a DNS packet; fail closed and let the caller try its fallback.
-            return Err(invalid());
-        }
-        if key == http::header::CONTENT_LENGTH
-            && length
-                .replace(value.trim().parse::<usize>().map_err(|_| invalid())?)
-                .is_some()
-        {
-            return Err(invalid());
-        }
-    }
-    if body.len() < 12 || length.is_some_and(|n| n != body.len()) {
-        return Err(invalid());
-    }
-    Ok(body.to_vec())
-}
-
-async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
-    let mut s = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(server))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp connect timeout"))??;
-    s.write_all(&(req.len() as u16).to_be_bytes()).await?;
-    s.write_all(req).await?;
-    let mut len_b = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut len_b))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp read timeout"))??;
-    let len = u16::from_be_bytes(len_b) as usize;
-    if !(12..=16384).contains(&len) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bad dns tcp len",
-        ));
-    }
-    let mut ans = vec![0u8; len];
-    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut ans))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp body timeout"))??;
-    if req.get(..2) != ans.get(..2) || ans[2] & 0x80 == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected DNS TCP reply",
-        ));
-    }
-    Ok(ans)
-}
-
 pub async fn run_dns_servers(
     udp: UdpSocket,
     tcp: TcpListener,
@@ -857,7 +733,8 @@ mod tests {
             server.send_to(&unrelated, peer).await.unwrap();
             server.send_to(&correct, peer).await.unwrap();
         };
-        let (result, ()) = tokio::join!(state.forward_udp_tcp(addr, &query), reply);
+        let transport = state.upstream();
+        let (result, ()) = tokio::join!(transport.forward_udp_tcp(addr, &query), reply);
         assert_eq!(result.unwrap(), correct);
     }
 
@@ -1092,25 +969,6 @@ mod tests {
     }
 }
 
-async fn dot_exchange(tcp: TcpStream, host: &str, req: &[u8]) -> io::Result<Vec<u8>> {
-    if req.len() < 12 || req.len() > 65535 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut tls = wrap_tls(Box::new(tcp), host, &[], None, false).await?;
-    tls.write_u16(req.len() as u16).await?;
-    tls.write_all(req).await?;
-    tls.flush().await?;
-    let n = tls.read_u16().await? as usize;
-    if n < 12 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut reply = vec![0; n];
-    tls.read_exact(&mut reply).await?;
-    if reply[..2] != req[..2] || reply[2] & 128 == 0 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(reply)
-}
 #[tokio::test]
 async fn dot_loopback() {
     use crate::tls;
@@ -1136,6 +994,94 @@ async fn dot_loopback() {
     )
     .unwrap();
     let (id, q) = crate::netutil::dns_request("example.org", 1).unwrap();
+    for scheme in ["tcp", "tls", "https"] {
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap = dns.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spec = format!(
+            "{scheme}://{SNI}:{}{}",
+            l.local_addr().unwrap().port(),
+            if scheme == "https" { "/dns-query" } else { "" }
+        );
+        let server = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (n, client) = dns.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[12..n - 4], b"\x06origin\x07example\0");
+            dns.send_to(&build_a_resp(&buf[..n], Ipv4Addr::LOCALHOST, 60), client)
+                .await
+                .unwrap();
+            let (peer, _) = l.accept().await.unwrap();
+            let mut s: crate::transport::BoxStream = if scheme == "tcp" {
+                Box::new(peer)
+            } else {
+                let tls =
+                    tokio_rustls::TlsAcceptor::from(server_config(STANDARD.decode(CERT).unwrap()))
+                        .accept(peer)
+                        .await
+                        .unwrap();
+                assert_eq!(tls.get_ref().1.server_name(), Some(SNI));
+                Box::new(tls)
+            };
+            let size = if scheme == "https" {
+                let mut header = vec![];
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(s.read_u8().await.unwrap());
+                }
+                String::from_utf8(header)
+                    .unwrap()
+                    .lines()
+                    .find_map(|s| s.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            } else {
+                s.read_u16().await.unwrap() as usize
+            };
+            let mut q = vec![0; size];
+            s.read_exact(&mut q).await.unwrap();
+            let answer = build_a_resp(&q, Ipv4Addr::new(8, 8, 4, 4), 60);
+            if scheme == "https" {
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        answer.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap()
+            } else {
+                s.write_u16(answer.len() as u16).await.unwrap()
+            }
+            s.write_all(&answer).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let policy = HashMap::from([("+.example".into(), vec!["bad://".into(), spec])]);
+        let h = crate::Engine::builder(crate::Config::default())
+            .ca_pem(
+                format!("-----BEGIN CERTIFICATE-----\n{CERT}\n-----END CERTIFICATE-----\n")
+                    .as_bytes(),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let result = h
+            .with_roots(crate::upstream::resolve_node(
+                "node.example",
+                bootstrap,
+                "ipv4_only",
+                &policy,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result[0].to_string(), "8.8.4.4");
+        assert_eq!(h.dns_stats().fake_pool_len, 0);
+        h.shutdown().await;
+        server.await.unwrap();
+    }
     for mode in 0..4 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();

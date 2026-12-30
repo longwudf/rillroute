@@ -1,7 +1,7 @@
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
 use crate::netutil::TargetAddr;
-use crate::transport::{apply_transport, BoxStream};
+use crate::transport::{apply_initial, BoxStream};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
 use aes_gcm::aead::{Aead, Payload};
@@ -176,13 +176,6 @@ impl VmessOutbound {
                 .ctx
                 .dial_server(&self.node.server, self.node.port)
                 .await?;
-            let mut stream = apply_transport(
-                base,
-                &self.node,
-                self.ctx.pinned_sha256.as_deref(),
-                self.ctx.skip_verify,
-            )
-            .await?;
 
             let (pkt, req_key, req_iv, resp_v) = {
                 let mut rng = rand::thread_rng();
@@ -302,7 +295,14 @@ impl VmessOutbound {
                 pkt.extend_from_slice(&enc_hdr);
                 (pkt, req_key, req_iv, resp_v)
             };
-            stream.write_all(&pkt).await?;
+            let mut stream = apply_initial(
+                base,
+                &self.node,
+                self.ctx.pinned_sha256.as_deref(),
+                self.ctx.skip_verify,
+                &pkt,
+            )
+            .await?;
             stream.flush().await?;
 
             let resp_key = sha256_16(&req_key);
@@ -606,6 +606,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dns = "127.0.0.1:1".parse().unwrap();
         let ctx = DialContext {
+            nameserver_policy: Default::default(),
             family: String::new(),
             upstream_dns: dns,
             relay: Some(std::sync::Arc::new(

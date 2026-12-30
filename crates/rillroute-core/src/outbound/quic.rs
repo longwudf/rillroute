@@ -2,7 +2,7 @@
 mod datagram;
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
-use crate::netutil::{is_public_ip, resolve_host_ips, TargetAddr};
+use crate::netutil::{is_public_ip, TargetAddr};
 use crate::quic_crypto::PureQuicClientConfig;
 use crate::transport::BoxStream;
 use blake2::{Blake2b, Digest};
@@ -231,7 +231,7 @@ async fn connect_quic_endpoint(
     alpn: &[&str],
     port: u16,
 ) -> io::Result<(Endpoint, Connection)> {
-    let ips = resolve_host_ips(&node.server, ctx.upstream_dns, &ctx.family).await?;
+    let ips = ctx.resolve_server(&node.server).await?;
     let target_ip = ips
         .into_iter()
         .find(|ip| is_public_ip(*ip) || cfg!(test) && ip.is_loopback())
@@ -831,6 +831,7 @@ mod tests {
             ..Node::default()
         };
         let ctx = DialContext {
+            nameserver_policy: Default::default(),
             upstream_dns: "127.0.0.1:53".parse().unwrap(),
             family: String::new(),
             pinned_sha256: None,
@@ -934,6 +935,7 @@ async fn quic_echo() {
             ..Default::default()
         };
         let ctx = DialContext {
+            nameserver_policy: Default::default(),
             upstream_dns: "127.0.0.1:53".parse().unwrap(),
             family: "ipv4".into(),
             pinned_sha256: None,

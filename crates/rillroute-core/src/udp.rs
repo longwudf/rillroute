@@ -64,7 +64,11 @@ pub(crate) async fn receive(s: &UdpSocket) -> io::Result<(Vec<u8>, SocketAddr)> 
     loop {
         s.readable().await?;
         // MSG_PEEK preserves datagrams on Unix truncation and Winsock WSAEMSGSIZE.
-        thread_local! {static SCRATCH: std::cell::RefCell<[u8;MTU]>=const {std::cell::RefCell::new([0;MTU])};}
+        thread_local! {
+            // GNU Windows expands even a const initializer through a lazy TLS shim.
+            #[cfg_attr(all(windows,target_env="gnu"),allow(clippy::missing_const_for_thread_local))]
+            static SCRATCH: std::cell::RefCell<[u8;MTU]> = const {std::cell::RefCell::new([0;MTU])};
+        }
         let size = match SCRATCH.with(|b| s.try_peek_from(&mut *b.borrow_mut())) {
             Ok((n, _)) if n < MTU => n.max(1),
             Ok(_) => 65536,

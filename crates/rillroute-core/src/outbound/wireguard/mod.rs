@@ -458,6 +458,7 @@ mod tests {
                 ..Default::default()
             },
             DialContext {
+                nameserver_policy: Default::default(),
                 upstream_dns: "127.0.0.1:53".parse().unwrap(),
                 family: String::new(),
                 pinned_sha256: None,

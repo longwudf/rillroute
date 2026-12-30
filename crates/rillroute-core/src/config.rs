@@ -99,6 +99,10 @@ pub struct Node {
     pub ws_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_host: Option<String>,
+    #[serde(default)]
+    pub max_early_data: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_data_header_name: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +221,8 @@ pub struct SubscriptionUsage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SubscriptionSource {
+    #[serde(default, deserialize_with = "deserialize_policy")]
+    pub nameserver_policy: NameServerPolicy,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -816,4 +822,29 @@ pub struct Cors {
 
 fn udp_timeout() -> u64 {
     60
+}
+
+pub type NameServerPolicy = HashMap<String, Vec<String>>;
+pub(crate) fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<NameServerPolicy, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Servers {
+        One(String),
+        List(Vec<String>),
+    }
+    HashMap::<String, Servers>::deserialize(d)?
+        .into_iter()
+        .map(|(k, v)| {
+            let list = match v {
+                Servers::One(s) => vec![s],
+                Servers::List(v) => v,
+            };
+            if k.trim().is_empty() || list.is_empty() || list.iter().any(|v| v.trim().is_empty()) {
+                return Err(serde::de::Error::custom("empty DNS policy"));
+            }
+            Ok((k, list))
+        })
+        .collect()
 }

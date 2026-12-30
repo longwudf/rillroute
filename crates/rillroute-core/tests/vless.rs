@@ -63,6 +63,7 @@ fn node(port: u16, reality: bool, vision: bool) -> Arc<dyn Outbound> {
     build_outbound(
         n,
         DialContext {
+            nameserver_policy: Default::default(),
             upstream_dns: dns,
             family: String::new(),
             skip_verify: false,

@@ -13,6 +13,7 @@ use tokio::{
 fn ctx() -> DialContext {
     let upstream_dns = "127.0.0.1:1".parse().unwrap();
     DialContext {
+        nameserver_policy: Default::default(),
         upstream_dns,
         family: String::new(),
         pinned_sha256: None,

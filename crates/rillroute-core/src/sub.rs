@@ -15,6 +15,7 @@ pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ParsedBundle {
+    pub nameserver_policy: crate::config::NameServerPolicy,
     pub nodes: Vec<Node>,
     pub groups: Vec<ProxyGroupConfig>,
     pub rules: Vec<CustomRule>,
@@ -387,7 +388,10 @@ pub fn parse_subscription_content(raw: &[u8]) -> Result<ParsedBundle, String> {
     }
 
     // 2. Try Clash / Mihomo YAML
-    if trimmed.contains("proxies:") || trimmed.contains("proxy-groups:") {
+    if trimmed.contains("proxies:")
+        || trimmed.contains("proxy-groups:")
+        || trimmed.contains("proxy-providers:")
+    {
         if let Ok(bundle) = parse_clash_yaml(trimmed) {
             if !bundle.nodes.is_empty() {
                 return Ok(bundle);
@@ -484,6 +488,55 @@ fn val_bool(v: &serde_yaml_ng::Value, key: &str) -> bool {
     v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
 }
 
+/// Expand one level of HTTPS providers. Do not forward parent credentials or
+/// accept file paths from a remote subscription.
+pub async fn parse_with_providers(
+    raw: &[u8],
+    bootstrap: SocketAddr,
+    via: Option<&dyn Outbound>,
+) -> Result<ParsedBundle, String> {
+    if raw.len() > MAX_SOURCE_BYTES {
+        return Err("订阅超过 2 MiB".into());
+    }
+    const PROVIDERS: &[u8] = b"proxy-providers:";
+    if !raw.windows(PROVIDERS.len()).any(|w| w == PROVIDERS) {
+        return parse_subscription_content(raw);
+    }
+    let mut doc: serde_yaml_ng::Value =
+        serde_yaml_ng::from_slice(raw).map_err(|_| "订阅 YAML 无效")?;
+    let Some(map) = doc
+        .get_mut("proxy-providers")
+        .and_then(|v| v.as_mapping_mut())
+    else {
+        return parse_subscription_content(raw);
+    };
+    if map.len() > 32 {
+        return Err("节点提供器超过 32".into());
+    }
+    let mut size = raw.len();
+    for (_, p) in map.iter_mut() {
+        if p.get("type").and_then(|v| v.as_str()) != Some("http") {
+            continue;
+        }
+        let url = p
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or("缺少节点提供器 URL")?;
+        let (bytes, _) = fetch_https(url, &DownloadOptions::default(), bootstrap, via).await?;
+        size += bytes.len();
+        if size > MAX_SOURCE_BYTES {
+            return Err("展开订阅超过 2 MiB".into());
+        }
+        let mut child: serde_yaml_ng::Value =
+            serde_yaml_ng::from_slice(&bytes).map_err(|_| "节点提供器 YAML 无效")?;
+        p["payload"] = child
+            .get_mut("proxies")
+            .map(std::mem::take)
+            .ok_or("缺少 proxies")?;
+    }
+    parse_doc(&doc)
+}
+
 fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
     let doc: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(text).map_err(|e| format!("YAML 解析失败: {e}"))?;
@@ -491,6 +544,13 @@ fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
 }
 pub(crate) fn parse_doc(doc: &serde_yaml_ng::Value) -> Result<ParsedBundle, String> {
     let mut bundle = ParsedBundle {
+        nameserver_policy: doc
+            .get("dns")
+            .and_then(|d| d.get("nameserver-policy"))
+            .map(|v| crate::config::deserialize_policy(v.clone()))
+            .transpose()
+            .map_err(|e| format!("nameserver-policy: {e}"))?
+            .unwrap_or_default(),
         format: "Clash YAML".into(),
         ..Default::default()
     };
@@ -505,6 +565,31 @@ pub(crate) fn parse_doc(doc: &serde_yaml_ng::Value) -> Result<ParsedBundle, Stri
         }
     }
 
+    let mut pools = HashMap::new();
+    if let Some(providers) = doc.get("proxy-providers") {
+        for (name, provider) in providers.as_mapping().ok_or("节点提供器需要映射")? {
+            let mut members = Vec::new();
+            for entry in provider
+                .get("payload")
+                .and_then(|p| p.as_sequence())
+                .ok_or("请先展开节点提供器")?
+            {
+                if bundle.nodes.len() >= 512 {
+                    return Err("展开节点超过 512".into());
+                }
+                let node = parse_clash_proxy(entry).ok_or("节点提供器内容无效")?;
+                if !seen.insert(node.name.clone()) {
+                    return Err("节点提供器存在重名节点".into());
+                }
+                members.push(node.name.clone());
+                bundle.nodes.push(node);
+            }
+            if members.is_empty() {
+                return Err("节点提供器为空".into());
+            }
+            pools.insert(name.as_str().ok_or("节点提供器名称无效")?, members);
+        }
+    }
     // Parse full Clash proxy-groups (select, url-test, fallback, load-balance + filters!)
     if let Some(groups) = doc.get("proxy-groups").and_then(|v| v.as_sequence()) {
         for g in groups.iter().take(128) {
@@ -519,7 +604,7 @@ pub(crate) fn parse_doc(doc: &serde_yaml_ng::Value) -> Result<ParsedBundle, Stri
                 "load-balance" => GroupKind::LoadBalance,
                 _ => continue,
             };
-            let proxies: Vec<String> = g
+            let mut proxies: Vec<String> = g
                 .get("proxies")
                 .and_then(|v| v.as_sequence())
                 .map(|arr| {
@@ -528,6 +613,17 @@ pub(crate) fn parse_doc(doc: &serde_yaml_ng::Value) -> Result<ParsedBundle, Stri
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(list) = g.get("use") {
+                for key in list.as_sequence().ok_or("use 需要列表")? {
+                    let pool = pools
+                        .get(key.as_str().ok_or("use 名称无效")?)
+                        .ok_or("未知节点提供器")?;
+                    if proxies.len() + pool.len() > 512 {
+                        return Err("组成员超过 512".into());
+                    }
+                    proxies.extend_from_slice(pool);
+                }
+            }
             let include_all = val_bool(g, "include-all") || val_bool(g, "include-all-proxies");
             let filter = val_str(g, "filter");
             let exclude_filter = val_str(g, "exclude-filter");
@@ -760,7 +856,19 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
             }
         }
     }
-    if let Some(ws) = v.get("ws-opts") {
+    if let Some(ws) = v
+        .get("ws-opts")
+        .or_else(|| v.get("http-upgrade-opts"))
+        .or_else(|| v.get("httpupgrade-opts"))
+    {
+        if ws.get("max-early-data").is_some() {
+            n.max_early_data = val_u16(ws, "max-early-data")?;
+        }
+        n.early_data_header_name = val_str(ws, "early-data-header-name");
+        n.ws_host = val_str(ws, "host");
+        if val_bool(ws, "v2ray-http-upgrade") {
+            n.network = Some("httpupgrade".into());
+        }
         n.ws_path = val_str(ws, "path");
         if let Some(hdrs) = ws.get("headers").and_then(|x| x.as_mapping()) {
             for (k, val) in hdrs {
@@ -939,6 +1047,19 @@ fn parse_singbox_json(doc: &serde_json::Value) -> Result<ParsedBundle, String> {
             skip_cert_verify_requested: skip_req,
             network,
             ws_path,
+            ws_host: tr
+                .and_then(|v| v.get("host"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            max_early_data: tr
+                .and_then(|v| v.get("max_early_data"))
+                .and_then(|v| v.as_u64())
+                .map(|v| u16::try_from(v).unwrap_or(u16::MAX))
+                .unwrap_or_default(),
+            early_data_header_name: tr
+                .and_then(|v| v.get("early_data_header_name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             grpc_service_name: grpc_svc,
             up_mbps: ob.get("up_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
             down_mbps: ob
@@ -1115,6 +1236,11 @@ fn parse_one_link(link: &str) -> Option<Node> {
         sni: q.get("sni").or_else(|| q.get("peer")).cloned(),
         network: q.get("type").cloned(),
         ws_path: q.get("path").cloned(),
+        max_early_data: match q.get("ed").or_else(|| q.get("max-early-data")) {
+            Some(n) => n.parse().ok()?,
+            None => 0,
+        },
+        early_data_header_name: q.get("early-data-header-name").cloned(),
         ws_host: q.get("host").cloned(),
         grpc_service_name: q.get("servicename").cloned(),
         xhttp_mode: q.get("mode").cloned(),

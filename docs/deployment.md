@@ -33,9 +33,9 @@ TUN 还需设置 `PrivateDevices=no`、`DevicePolicy=closed` 和 `DeviceAllow=/d
 先用 `opkg print-architecture` 或 `apk --print-arch` 确认设备接受包的架构标识。发布包覆盖 aarch64_generic（默认档）、arm_cortex-a7_neon-vfpv4（ARMv7 硬浮点全功能档）、x86_64（全功能档）。不匹配时不要强制安装。先备份已有配置。以下以 x86_64 为例，按当前固件包管理器二选一。APK v3 本地包未签名，仅对已核验来源与哈希的文件使用 --allow-untrusted。
 
 ~~~sh
-opkg install ./rillroute_0.6.1-r1_x86_64.ipk
+opkg install ./rillroute_0.7.0-r1_x86_64.ipk
 # 或
-apk add --allow-untrusted ./rillroute_0.6.1-r1_x86_64.apk
+apk add --allow-untrusted ./rillroute_0.7.0-r1_x86_64.apk
 ~~~
 
 ~~~sh
@@ -47,18 +47,18 @@ logread -e rillroute
 
 服务读取 /etc/rillroute/config.yaml，工作目录 /etc/rillroute/state。频繁更新时注意闪存写入量。卸载前执行 `/etc/init.d/rillroute stop` 和 `/etc/init.d/rillroute disable`，再执行 `opkg remove rillroute` 或 `apk del rillroute`。配置及运行缓存请单独备份和清理。
 
-在 x86_64 Linux 上准备 Docker、xz 和原始 Release 文件，在仓库根目录运行 `sh packaging/openwrt/build.sh 0.6.1 /path/to/dist`。构建容器按摘要固定，离线打包，核对 ELF 架构、版本、元数据、解包权限和内容。相同输入可重复构建。
+在 x86_64 Linux 上准备 Docker、xz 和原始 Release 文件，在仓库根目录运行 `sh packaging/openwrt/build.sh 0.7.0 /path/to/dist`。构建容器按摘要固定，离线打包，核对 ELF 架构、版本、元数据、解包权限和内容。相同输入可重复构建。
 
 ## Docker
 
 将对应 Linux 静态 ELF 放在 bin/amd64/rillroute、bin/arm64/rillroute 或 bin/armv7/rillroute。使用仓库根目录作为构建上下文，生产配置和私钥放在上下文之外。单架构示例使用 Linux 主机网络，仅允许主机访问默认回环端口。
 
 ~~~sh
-docker build -f packaging/docker/Dockerfile -t rillroute:0.6.1 .
-docker run --rm rillroute:0.6.1 -t
+docker build -f packaging/docker/Dockerfile -t rillroute:0.7.0 .
+docker run --rm rillroute:0.7.0 -t
 docker run -d --name rr --network host --read-only --cap-drop ALL \
   -v /etc/rillroute:/etc/rillroute:ro -v /srv/rillroute:/var/lib/rillroute \
-  rillroute:0.6.1
+  rillroute:0.7.0
 docker kill --signal HUP rr
 docker stop rr
 docker rm rr

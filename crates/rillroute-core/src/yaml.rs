@@ -71,6 +71,7 @@ impl AppConfig {
                     | "secret"
                     | "proxies"
                     | "proxy-groups"
+                    | "proxy-providers"
                     | "rules"
                     | "rule-providers"
                     | "dns"
@@ -82,6 +83,12 @@ impl AppConfig {
         }
         let bundle = sub::parse_doc(&v)?;
         let nodes = list(&v, "proxies")?;
+        let mut nodes: Vec<_> = nodes.iter().collect();
+        if let Some(map) = v.get("proxy-providers").and_then(Value::as_mapping) {
+            for provider in map.values() {
+                nodes.extend(list(provider, "payload")?)
+            }
+        }
         if nodes.len() != bundle.nodes.len() {
             return Err("proxies 含无效、重复、受限地址或超限节点".into());
         }
@@ -93,6 +100,9 @@ impl AppConfig {
                 return Err(format!(
                     "proxies[{i}] flow 和 client-fingerprint 必须是字符串"
                 ));
+            }
+            if matches!(n.network.as_deref(), Some("ws" | "httpupgrade")) {
+                crate::transport::ws_options(n).map_err(|e| format!("proxies[{i}] {e}"))?;
             }
             if n.kind == "wireguard" && !cfg!(feature = "wireguard") {
                 return Err("FeatureDisabled: wireguard".into());
@@ -156,6 +166,7 @@ impl AppConfig {
             sources: vec![SubscriptionSource {
                 id: "yaml".into(),
                 nodes: bundle.nodes,
+                nameserver_policy: bundle.nameserver_policy,
                 ..Default::default()
             }],
             controller_secret: text(&v, "secret", "")?.into(),
@@ -341,7 +352,10 @@ impl AppConfig {
                 for (k, x) in p.as_mapping().ok_or("nameserver-policy 需要映射")? {
                     cfg.dns.nameserver_policy.insert(
                         k.as_str().ok_or("策略域名无效")?.into(),
-                        x.as_str().ok_or("策略上游需要字符串")?.into(),
+                        x.as_str()
+                            .or_else(|| x.as_sequence()?.first()?.as_str())
+                            .ok_or("策略上游不能为空")?
+                            .into(),
                     );
                 }
             }
@@ -351,7 +365,7 @@ impl AppConfig {
             .custom_upstreams
             .iter()
             .chain(&cfg.dns.fallback_upstreams)
-            .chain(cfg.dns.nameserver_policy.values())
+            .chain(cfg.sources[0].nameserver_policy.values().flatten())
         {
             if crate::netutil::dot_addr(spec).is_some() {
                 continue;
@@ -360,6 +374,9 @@ impl AppConfig {
                 .strip_prefix("udp://")
                 .or_else(|| spec.strip_prefix("tcp://"))
                 .unwrap_or(spec);
+            if raw != spec && crate::netutil::dns_address(raw, 53).is_some() {
+                continue;
+            }
             if raw.parse::<IpAddr>().is_err()
                 && !raw.parse::<SocketAddr>().is_ok_and(|a| a.port() > 0)
                 && !url::Url::parse(spec)
@@ -505,4 +522,17 @@ fn hysteria2_obfs_validation() {
         panic!("unsupported obfs was accepted")
     };
     assert!(error.contains("unsupported Hysteria2 obfs"));
+}
+
+#[test]
+fn transport_and_policy() {
+    let raw="mixed-port: 7890\ndns:\n  nameserver-policy:\n    '+.example': ['tcp://dns.example:8080','udp://127.0.0.1:53']\nproxies:\n  - {type: trojan, password: test, name: a, server: node.example, port: 443, network: ws, ws-opts: {path: /x, max-early-data: 2048, early-data-header-name: X-First}}\nrules: ['MATCH,a']";
+    let cfg = AppConfig::from_yaml(raw).unwrap();
+    assert_eq!(cfg.sources[0].nameserver_policy["+.example"].len(), 2);
+    assert_eq!(
+        crate::transport::ws_options(&cfg.sources[0].nodes[0]).unwrap(),
+        ("/x".into(), 2048, "X-First")
+    );
+    assert!(AppConfig::from_yaml(&raw.replace("X-First", "Connection")).is_err());
+    assert!(AppConfig::from_yaml(&raw.replace("2048", "8193")).is_err());
 }

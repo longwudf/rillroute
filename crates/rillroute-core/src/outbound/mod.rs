@@ -10,7 +10,7 @@ pub mod vmess;
 pub mod wireguard;
 
 use crate::config::Node;
-use crate::netutil::{dial_tcp_resolved, TargetAddr};
+use crate::netutil::{connect_ips, TargetAddr};
 use crate::transport::BoxStream;
 use std::future::Future;
 use std::io;
@@ -88,6 +88,7 @@ async fn dial_public_resolved<T: Outbound + ?Sized>(
 
 #[derive(Clone)]
 pub struct DialContext {
+    pub nameserver_policy: Arc<crate::config::NameServerPolicy>,
     pub upstream_dns: SocketAddr,
     pub family: String,
     pub pinned_sha256: Option<String>,
@@ -96,18 +97,45 @@ pub struct DialContext {
 }
 
 impl DialContext {
-    pub async fn dial_server(&self, host: &str, port: u16) -> io::Result<BoxStream> {
-        if let Some(ref relay) = self.relay {
-            let target = TargetAddr::Domain(host.to_string(), port);
-            return relay.dial_tcp(&target).await;
+    async fn resolve_server(&self, host: &str) -> io::Result<Vec<std::net::IpAddr>> {
+        crate::upstream::resolve_node(
+            host,
+            self.upstream_dns,
+            &self.family,
+            &self.nameserver_policy,
+        )
+        .await
+    }
+
+    async fn endpoint(&self, host: &str, port: u16) -> io::Result<TargetAddr> {
+        if self.relay.is_some()
+            && self.nameserver_policy.is_empty()
+            && host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Ok(TargetAddr::Domain(host.into(), port));
         }
-        let (stream, _) =
-            dial_tcp_resolved(host, port, self.upstream_dns, &self.family, true).await?;
+        let ip = self
+            .resolve_server(host)
+            .await?
+            .into_iter()
+            .find(|ip| crate::netutil::is_public_ip(*ip))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "非公网节点地址"))?;
+        Ok(TargetAddr::Ip(SocketAddr::new(ip, port)))
+    }
+
+    pub async fn dial_server(&self, host: &str, port: u16) -> io::Result<BoxStream> {
+        if let Some(relay) = &self.relay {
+            return relay.dial_tcp(&self.endpoint(host, port).await?).await;
+        }
+        let (stream, _) = connect_ips(self.resolve_server(host).await?, port, true).await?;
         Ok(Box::new(stream))
     }
 }
 
 pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>, String> {
+    if matches!(node.network.as_deref(), Some("ws" | "httpupgrade")) {
+        crate::transport::ws_options(&node).map_err(|e| e.to_string())?;
+    }
     if node.kind != "vless" {
         vless::validate(&node)?;
     }
@@ -303,10 +331,16 @@ impl DialContext {
         Ok(())
     }
     async fn udp_path(&self, target: &TargetAddr) -> io::Result<Box<dyn crate::udp::UdpSession>> {
+        let resolved = match target {
+            TargetAddr::Domain(host, port) => self.endpoint(host, *port).await?,
+            _ => target.clone(),
+        };
         if let Some(relay) = &self.relay {
-            return relay.dial_udp(target).await;
+            return relay.dial_udp(&resolved).await;
         }
-        let a = crate::udp::resolve(target, self.upstream_dns).await?;
+        let TargetAddr::Ip(a) = resolved else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
         if !crate::netutil::is_public_ip(a.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

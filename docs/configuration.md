@@ -9,9 +9,9 @@
 - mixed-port、port、socks-port、redir-port 分别配置混合、HTTP、SOCKS5 和 Linux IPv4/IPv6 透明 TCP 入口。0 表示关闭。bind-address 使用 IP 或 *。allow-lan 默认关闭。authentication 为 user:password 字符串列表。请限制配置文件读取权限。
 - mode 支持 rule、global 和 direct。规则按声明顺序匹配，未命中时直连。global 默认选择首个策略组，未配置组时使用 DIRECT。建议明确设置 MATCH。log-level 可用 debug、info、warning、error、silent，当前仅保存该设置，诊断错误由 CLI 输出。
 - proxies 支持 socks5、http、ss、trojan、vmess、vless、anytls、hysteria2、tuic、wireguard。内置 DIRECT、REJECT、REJECT-DROP。dialer-proxy 引用已声明的节点。节点地址沿用公网保护，私有 IP 字面量会被拒绝。QUIC 出站可承载 TCP 和 UDP。
-- proxy-groups 支持 select、url-test、fallback、load-balance。测速和订阅地址会产生外部网络请求。rules 支持域名、IP 网段、端口、GeoSite、GEOIP、RULE-SET、MATCH 等。GEOIP 仅含内置的 PRIVATE、LAN、TELEGRAM 和精简 CN IPv4 范围。
+- proxy-groups 支持 select、url-test、fallback、load-balance。测速和订阅地址会产生外部网络请求。rules 支持域名、IP 网段、端口、GeoSite、GEOIP、RULE-SET、MATCH 等。未注入宿主匹配器时，GEOIP 使用内置的 PRIVATE、LAN、TELEGRAM 和精简 CN IPv4 范围。
 - rule-providers 使用 file + path 或 http + HTTPS URL，支持 domain、ipcidr、classical 的文本或 YAML payload。文件相对主配置解析。远程规则集按整小时异步更新。首次下载前没有命中的规则会继续向后匹配，请设置安全的兜底策略。外部二进制 MRS 提供器尚未接入。内置 GeoSite 从核心库中的快照按需解码。
-- dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，透明部署需配合 Linux REDIRECT 或 TPROXY 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp://、tls:// 或 https:// 地址。nameserver-policy 每个匹配模式指定一个字符串上游。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
+- dns.enable 控制 DNS 监听，dns.listen 为 IP:端口。enhanced-mode 支持 fake-ip 与 redir-host。Fake-IP 地址池为 198.18.0.0/16，透明部署需配合 Linux REDIRECT 或 TPROXY 和宿主转发规则。nameserver、fallback 使用 IP、udp://、tcp://、tls:// 或 https:// 地址。nameserver-policy 支持字符串与列表。主配置的局域网 DNS 服务使用每个模式的首个上游，节点解析按列表尝试。默认引导解析为 1.1.1.1:53，可通过 EngineBuilder 修改。主机名解析失败时可能调用系统解析器。ipv6 影响 DNS AAAA 过滤。hosts 支持单个 IP 值。sniffer 的 enable、override-destination、skip-domain 作用于透明入站。
 
 ## 外部控制
 
@@ -104,3 +104,33 @@ rules:
 CLI 在 -d DIR 指定的 providers 子目录按名称、URL 和行为的 SHA-256 索引文件。规则正文上限 2 MiB，另有 40 字节时间戳和 SHA-256 校验头。同目录临时文件同步后以 rename 替换旧文件。坏文件、过期缓存和未来时间戳会被忽略。请将目录限制为运行账户独占。换源后无用的旧文件可在停机时清理。写入失败记入日志，不回滚已生效的内存规则。缓存不提供来源签名。
 
 嵌入方可在启动或重载前填充 local_providers 与 updated_at，使用 EngineBuilder::provider_cache 注册 host::ProviderCache。回调在阻塞工作线程执行，核心库不会自行写入磁盘。
+
+## 订阅来源与节点解析
+
+~~~yaml
+dns:
+  nameserver-policy:
+    '+.edge.example':
+      - tcp://dns.example:8080
+      - udp://192.168.1.1:53
+    'one.edge.example': https://resolver.example/dns-query
+~~~
+
+订阅中的策略只用于本来源节点的 server。精确域名优先，其次选择最长匹配模式。`+.` 包含域名本身及其子域，`*.` 匹配一层。支持裸 IP、IP:端口、UDP、TCP、DoT（tls://，默认 853）和 DoH。IPv6 加端口使用方括号。上游主机名只向引擎指定的引导 DNS 查询，避免递归。单次交换限时 8 秒，策略总预算 12 秒。未命中或失败后使用宿主默认解析路径。节点字面 IP 不查策略。
+
+只导入可信订阅，来源 DNS 可以访问内网解析器。私有 CA 需由宿主配置。独立 CLI 主配置仍限制全局 DoT 公网地址。主配置支持内联 proxy-providers 的 payload 与策略组 use 列表。远程节点提供器由嵌入 API 展开，详见[宿主接口](embedding.md)。
+
+## WebSocket 首包与 HTTPUpgrade
+
+在 VLESS、VMess、Trojan 中设置 `network: ws`。以下两种路径均可用，查询参数 ed 优先，其他参数保留。
+
+~~~yaml
+ws-opts:
+  path: /tunnel?ed=2048
+  max-early-data: 2048
+  early-data-header-name: Sec-WebSocket-Protocol
+~~~
+
+默认关闭，最大 8192 字节。首包前缀按无填充 Base64URL 写入升级头，剩余字节通过带掩码的二进制帧发送。请启用 TLS，并避免在服务端记录含认证信息的请求头。此功能与 TLS 0-RTT 分开。
+
+设置 `network: httpupgrade`，可用 `http-upgrade-opts: {path: /tunnel, host: edge.example}`。客户端确认 HTTP/1.1 101、Connection 和 Upgrade 响应头后转为裸流。此模式不接受非零 ed，普通 WS 还会校验 Sec-WebSocket-Accept。

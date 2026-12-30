@@ -115,6 +115,7 @@ impl ProxyManager {
             build_outbound(
                 direct_node,
                 DialContext {
+                    nameserver_policy: Default::default(),
                     upstream_dns,
                     family: String::new(),
                     pinned_sha256: None,
@@ -129,6 +130,7 @@ impl ProxyManager {
             build_outbound(
                 reject_node,
                 DialContext {
+                    nameserver_policy: Default::default(),
                     upstream_dns,
                     family: String::new(),
                     pinned_sha256: None,
@@ -143,6 +145,7 @@ impl ProxyManager {
             build_outbound(
                 reject_drop_node,
                 DialContext {
+                    nameserver_policy: Default::default(),
                     upstream_dns,
                     family: String::new(),
                     pinned_sha256: None,
@@ -164,6 +167,7 @@ impl ProxyManager {
             }
         }
         for src in &cfg.sources {
+            let policy = Arc::new(src.nameserver_policy.clone());
             for node in &src.nodes {
                 // Keep the existing unqualified name for the last owner. Give
                 // earlier owners a distinct key so scoped groups never dial a
@@ -181,10 +185,11 @@ impl ProxyManager {
                 }
                 all_node_names.push((&src.id, &node.name, key.clone()));
                 if node.dialer_proxy.is_some() {
-                    chained.push((src, node, key));
+                    chained.push((src, node, key, policy.clone()));
                     continue;
                 }
                 let ctx = DialContext {
+                    nameserver_policy: policy.clone(),
                     upstream_dns,
                     family: node
                         .family
@@ -207,7 +212,7 @@ impl ProxyManager {
         let known: HashSet<_> = outbounds
             .keys()
             .cloned()
-            .chain(chained.iter().map(|(_, _, k)| k.clone()))
+            .chain(chained.iter().map(|(_, _, k, _)| k.clone()))
             .collect();
         let mut dialers = HashMap::new();
         // Build Proxy Groups with dynamic include-all + filter + exclude-filter
@@ -303,7 +308,7 @@ impl ProxyManager {
         while !chained.is_empty() {
             let last = chained.len();
             let pending = std::mem::take(&mut chained);
-            for (src, node, key) in pending {
+            for (src, node, key, policy) in pending {
                 let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
                 let relay_key = aliases
                     .get(&src.id)
@@ -322,7 +327,7 @@ impl ProxyManager {
                         .map(|m| Some((m.clone(), outbounds.get(m)?.clone())))
                         .collect::<Option<HashMap<_, _>>>()
                     else {
-                        chained.push((src, node, key));
+                        chained.push((src, node, key, policy));
                         continue;
                     };
                     Some(Arc::new(GroupRelay {
@@ -331,11 +336,12 @@ impl ProxyManager {
                         name: relay_key.to_owned(),
                     }) as Arc<dyn Outbound>)
                 } else {
-                    chained.push((src, node, key));
+                    chained.push((src, node, key, policy));
                     continue;
                 };
                 dialers.insert(key.clone(), relay_key.to_owned());
                 let ctx = DialContext {
+                    nameserver_policy: policy,
                     upstream_dns,
                     family: node
                         .family

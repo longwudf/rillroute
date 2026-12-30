@@ -30,6 +30,7 @@ pub struct EngineBuilder {
     slots: usize,
     devices: Arc<dyn DeviceResolver>,
     reporter: Arc<dyn HostReporter>,
+    geo: Option<Arc<dyn GeoIpMatcher>>,
     cache: Option<Arc<dyn ProviderCache>>,
     roots: Arc<rustls::RootCertStore>,
 }
@@ -46,6 +47,7 @@ struct Inner {
     slots: u32,
     timer: Job,
     refresh: Mutex<Job>,
+    geo: Option<Arc<dyn GeoIpMatcher>>,
     cache: Option<Arc<dyn ProviderCache>>,
     provider_lock: Mutex<()>,
     reset: tokio::sync::watch::Sender<()>,
@@ -76,6 +78,7 @@ impl Engine {
             slots: 160,
             devices: Arc::new(NoHost),
             reporter: Arc::new(NoHost),
+            geo: None,
             cache: None,
             roots: tls::root_store(),
         }
@@ -194,6 +197,7 @@ impl Engine {
                 tun: Mutex::new(tun),
                 refresh: Mutex::new(refresh),
                 reset,
+                geo: b.geo,
                 cache: b.cache,
                 provider_lock: Mutex::new(()),
                 slots: b.slots as u32,
@@ -226,6 +230,10 @@ impl EngineBuilder {
         self.devices = d;
         self
     }
+    pub fn geo_ip_matcher(mut self, matcher: Arc<dyn GeoIpMatcher>) -> Self {
+        self.geo = Some(matcher);
+        self
+    }
     pub fn provider_cache(mut self, cache: Arc<dyn ProviderCache>) -> Self {
         self.cache = Some(cache);
         self
@@ -246,11 +254,19 @@ impl EngineBuilder {
         {
             self.cfg.budget = crate::netstack::Budget::new(self.slots);
         }
-        let snapshot = prepare(std::mem::take(&mut self.cfg), self.upstream)?;
+        let snapshot = prepare(
+            std::mem::take(&mut self.cfg),
+            self.upstream,
+            self.geo.clone(),
+        )?;
         Ok(Engine(self, snapshot))
     }
 }
-fn prepare(mut cfg: Config, upstream: SocketAddr) -> Result<Snapshot> {
+fn prepare(
+    mut cfg: Config,
+    upstream: SocketAddr,
+    geo: Option<Arc<dyn GeoIpMatcher>>,
+) -> Result<Snapshot> {
     cfg.validate()?;
     let mut providers = HashMap::new();
     for p in &mut cfg.rules.providers {
@@ -264,7 +280,7 @@ fn prepare(mut cfg: Config, upstream: SocketAddr) -> Result<Snapshot> {
         }
     }
     Ok(Snapshot {
-        rules: Arc::new(RuleEngine::compile(&cfg, providers)),
+        rules: Arc::new(RuleEngine::compile(&cfg, providers).with_geo(geo)),
         proxies: Arc::new(ProxyManager::build(&cfg, upstream)?),
         config: cfg,
     })
@@ -420,8 +436,36 @@ impl EngineHandle {
             .telemetry()
             .recheck_routes(&s.rules, &s.proxies, &s.config.mixed))
     }
+    /// Scope a host operation to this engine's CA store. Detached tasks need their own scope.
+    pub async fn with_roots<F: std::future::Future>(&self, operation: F) -> F::Output {
+        tls::ROOTS.scope(self.0.roots.clone(), operation).await
+    }
+
+    #[cfg(feature = "dns")]
+    pub fn dns_stats(&self) -> crate::dns::DnsStats {
+        self.0.state.dns.stats()
+    }
+
+    pub async fn listener_health(&self) -> HashMap<(Listener, SocketAddr), bool> {
+        let probes: Vec<_> = self
+            .0
+            .tasks
+            .lock()
+            .await
+            .iter()
+            .map(|(&key, s)| (key, !s.job.0.is_finished(), s.probes.clone()))
+            .collect();
+        let mut snapshot = HashMap::new();
+        for (key, mut ok, channels) in probes {
+            for p in channels {
+                ok = ok && health::alive(&p).await;
+            }
+            snapshot.insert(key, ok);
+        }
+        snapshot
+    }
+
     pub async fn healthy(&self) -> bool {
-        let tasks = self.0.tasks.lock().await;
         #[cfg(feature = "tun")]
         if self
             .0
@@ -436,14 +480,7 @@ impl EngineHandle {
         if *self.0.state.stop.borrow() || self.0.timer.0.is_finished() {
             return false;
         }
-        for t in tasks.values() {
-            for p in &t.probes {
-                if !health::alive(p).await {
-                    return false;
-                }
-            }
-        }
-        true
+        self.listener_health().await.values().all(|ok| *ok) && !*self.0.state.stop.borrow()
     }
     pub async fn shutdown(&self) {
         let mut tasks = self.0.tasks.lock().await;
@@ -550,7 +587,7 @@ impl EngineHandle {
         if cfg.tun != st.current.read().unwrap().config.tun {
             return Err("TUN 设备参数变化需要重启".into());
         }
-        let next = prepare(cfg, self.0.upstream)?;
+        let next = prepare(cfg, self.0.upstream, self.0.geo.clone())?;
         let mut pending = Vec::new();
         for &k in &next.config.listeners {
             if !tasks.contains_key(&k) {
@@ -585,6 +622,9 @@ impl EngineHandle {
                 }
                 if let Some(&(prev, node)) = before.get(key) {
                     if n != node
+                        || (src.nameserver_policy != prev.nameserver_policy
+                            && crate::upstream::policy_for(&n.server, &src.nameserver_policy)
+                                != crate::upstream::policy_for(&n.server, &prev.nameserver_policy))
                         || src.options.family != prev.options.family
                         || old.config.effective_pin(prev, node) != next.config.effective_pin(src, n)
                         || old.config.skip_verify_active(prev, node)
@@ -773,11 +813,10 @@ async fn update_sources(cfg: &mut Config, upstream: SocketAddr, pm: &ProxyManage
             .then(|| pm.resolve(&cfg.default_group, "").0);
         let (raw, usage) =
             sub::fetch_https(&src.url, &src.options, upstream, via.as_deref()).await?;
-        let (mut nodes, _) = sub::filter_nodes_by_regex(
-            sub::parse_subscription_content(&raw)?.nodes,
-            &src.include_filter,
-            &src.exclude_filter,
-        );
+        let bundle = sub::parse_with_providers(&raw, upstream, via.as_deref()).await?;
+        src.nameserver_policy = bundle.nameserver_policy;
+        let (mut nodes, _) =
+            sub::filter_nodes_by_regex(bundle.nodes, &src.include_filter, &src.exclude_filter);
         if nodes.is_empty() {
             return Err("订阅没有可用节点".into());
         }
@@ -799,6 +838,67 @@ mod tests {
         inbound::FlowRoute,
         netutil::TargetAddr,
     };
+    #[tokio::test]
+    async fn host_geoip_overrides_classical_and_direct_rules() {
+        #[derive(Debug)]
+        struct Exact;
+        impl GeoIpMatcher for Exact {
+            fn matches(&self, c: &str, ip: std::net::IpAddr) -> Option<bool> {
+                (c == "CN").then(|| ip.to_string() == "2001:db8::1")
+            }
+        }
+        let mut cfg = Config {
+            standard: true,
+            groups: vec![],
+            default_group: "DIRECT".into(),
+            enabled: true,
+            mode: crate::config::RunMode::Rule,
+            ..Default::default()
+        };
+        cfg.rules.providers.push(crate::config::RuleProviderConfig {
+            name: "cn".into(),
+            url: String::new(),
+            behavior: "classical".into(),
+            interval_hours: 1,
+            updated_at: 0,
+            count: 0,
+        });
+        cfg.local_providers
+            .insert("cn".into(), "GEOIP,CN,no-resolve".into());
+        cfg.rules.custom_rules = ["RULE-SET,cn,REJECT", "GEOIP,CN,REJECT", "MATCH,DIRECT"]
+            .into_iter()
+            .map(|s| crate::sub::parse_clash_rule_line(s).unwrap())
+            .collect();
+        let h = Engine::builder(cfg.clone())
+            .geo_ip_matcher(Arc::new(Exact))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        for i in 0..2 {
+            if i == 1 {
+                cfg.rules.custom_rules.remove(0);
+                h.reload(cfg.clone()).await.unwrap();
+            }
+            let rules = h.0.state.current.read().unwrap().rules.clone();
+            let route = |ip: &str| {
+                rules
+                    .evaluate("", Some(ip.parse().unwrap()), 443, None, None)
+                    .target
+            };
+            assert_eq!(route("2001:db8::1"), "REJECT");
+            assert_eq!(route("14.1.1.1"), "DIRECT");
+            assert!(rules.providers["cn"].matches(
+                "",
+                Some("2001:db8::1".parse().unwrap()),
+                443,
+                None,
+                None
+            ));
+        }
+        h.shutdown().await;
+    }
     #[tokio::test(start_paused = true)]
     async fn provider_deadlines_and_reload() {
         let mut cfg = Config::default();
@@ -897,6 +997,10 @@ mod tests {
             .insert("DIRECT".into(), Arc::new(MemoryDial(opened)));
         let h = engine.start().await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(
+                h.listener_health().await.get(&(Listener::Mixed, addr)),
+                Some(&true)
+            );
             let mut http = TcpStream::connect(addr).await.unwrap();
             http.write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")
                 .await
