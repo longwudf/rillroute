@@ -195,9 +195,13 @@ mod original {
     use std::{mem::size_of, os::fd::AsRawFd};
     fn parse(raw: &libc::sockaddr_storage, len: usize, v6: bool) -> io::Result<SocketAddr> {
         let family = raw.ss_family as i32;
+        let max = size_of::<libc::sockaddr_storage>();
         // SAFETY: storage is initialized, aligned for both layouts, and the
         // family and returned byte count are checked before each cast.
-        if v6 && family == libc::AF_INET6 && len == size_of::<libc::sockaddr_in6>() {
+        // Linux netfilter SO_ORIGINAL_DST / IP6T_SO_ORIGINAL_DST leave *optlen
+        // unchanged when the caller passes a larger buffer (e.g. sockaddr_storage).
+        if v6 && family == libc::AF_INET6 && (size_of::<libc::sockaddr_in6>()..=max).contains(&len)
+        {
             let a = unsafe { &*std::ptr::from_ref(raw).cast::<libc::sockaddr_in6>() };
             let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
             let port = u16::from_be(a.sin6_port);
@@ -212,7 +216,7 @@ mod original {
                 .into(),
             });
         }
-        if !v6 && family == libc::AF_INET && len == size_of::<libc::sockaddr_in>() {
+        if !v6 && family == libc::AF_INET && (size_of::<libc::sockaddr_in>()..=max).contains(&len) {
             let a = unsafe { &*std::ptr::from_ref(raw).cast::<libc::sockaddr_in>() };
             return Ok(SocketAddr::new(
                 Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into(),
@@ -228,9 +232,13 @@ mod original {
         } else {
             libc::IPPROTO_IP
         };
-        let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let mut len = if v6 {
+            size_of::<libc::sockaddr_in6>()
+        } else {
+            size_of::<libc::sockaddr_in>()
+        } as libc::socklen_t;
         // SAFETY: zero initializes plain storage. The borrowed fd stays open,
-        // and getsockopt receives the full writable capacity of the output.
+        // and getsockopt receives the exact capacity of the target sockaddr layout.
         let mut raw: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::getsockopt(
@@ -250,6 +258,7 @@ mod original {
     fn address_layout() {
         assert_eq!(size_of::<libc::sockaddr_in>(), 16);
         assert_eq!(size_of::<libc::sockaddr_in6>(), 28);
+        let storage_len = size_of::<libc::sockaddr_storage>();
         // SAFETY: zeroed storage is valid and large enough for an aligned sockaddr_in6.
         let mut raw: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         for ip in ["2001:db8::7", "::ffff:192.0.2.8"] {
@@ -257,13 +266,23 @@ mod original {
             a.sin6_family = libc::AF_INET6 as _;
             a.sin6_port = 443u16.to_be();
             a.sin6_addr.s6_addr = ip.parse::<Ipv6Addr>().unwrap().octets();
-            assert_eq!(
-                parse(&raw, 28, true).unwrap(),
-                SocketAddr::new(ip.parse::<IpAddr>().unwrap().to_canonical(), 443)
-            );
+            let expected = SocketAddr::new(ip.parse::<IpAddr>().unwrap().to_canonical(), 443);
+            assert_eq!(parse(&raw, 28, true).unwrap(), expected);
+            assert_eq!(parse(&raw, storage_len, true).unwrap(), expected);
             assert!(parse(&raw, 16, true).is_err());
             assert!(parse(&raw, 16, false).is_err());
         }
+        // SAFETY: zeroed storage is valid and large enough for an aligned sockaddr_in.
+        let mut raw4: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let a4 = unsafe { &mut *std::ptr::from_mut(&mut raw4).cast::<libc::sockaddr_in>() };
+        a4.sin_family = libc::AF_INET as _;
+        a4.sin_port = 443u16.to_be();
+        a4.sin_addr.s_addr = u32::from_ne_bytes([198, 18, 0, 1]);
+        let expected4: SocketAddr = "198.18.0.1:443".parse().unwrap();
+        assert_eq!(parse(&raw4, 16, false).unwrap(), expected4);
+        assert_eq!(parse(&raw4, storage_len, false).unwrap(), expected4);
+        assert!(parse(&raw4, 15, false).is_err());
+        assert!(parse(&raw4, storage_len + 1, false).is_err());
     }
 }
 #[cfg(all(target_os = "linux", any(feature = "redirect", feature = "tproxy")))]

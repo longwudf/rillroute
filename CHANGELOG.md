@@ -1,5 +1,9 @@
 # RillRoute 版本记录
 
+## v0.7.1
+
+- 修复 Linux `REDIRECT` 透明代理在实机内核下获取原始目标地址失败的问题：`SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` 在内核中不会把传入的 `sockaddr_storage` 长度回写缩小为 `sockaddr_in` / `sockaddr_in6`，导致原 `len == 16 / 28` 严格相等判断误判为 `InvalidData` 并立即断开转发连接；现改为传入精确结构体长度并接受合法范围长度，补充 IPv4/IPv6 长度回归测试。
+
 ## v0.7.0
 
 - 节点解析按订阅来源保存 DNS 策略，支持字符串、上游列表、通配符、私有 DNS 和独立自举。节点域名的解析结果仍须通过公网地址检查。

@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "rillroute"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64",
  "percent-encoding",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "rillroute-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "router-embed"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "rillroute-core",
  "tokio",
