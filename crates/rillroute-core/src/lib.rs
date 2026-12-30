@@ -31,3 +31,10 @@ pub mod udp;
 mod yaml;
 pub use config::AppConfig as Config;
 pub use engine::{Engine, EngineBuilder, EngineHandle};
+
+mod atomic {
+    #[cfg(not(target_has_atomic = "64"))]
+    pub use portable_atomic::{AtomicI64, AtomicU64};
+    #[cfg(target_has_atomic = "64")]
+    pub use std::sync::atomic::{AtomicI64, AtomicU64};
+}

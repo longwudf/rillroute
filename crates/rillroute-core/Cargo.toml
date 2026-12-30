@@ -21,6 +21,9 @@ redirect = ["dep:libc"]
 quic = ["dep:quinn","dep:quinn-proto"]
 embedded-geosite = []
 
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1"
+
 [dependencies]
 # Enable automatic wiping of the KEM shared-key array.
 hybrid-array = { version = "0.2.3", optional = true, default-features = false, features = ["zeroize"] }

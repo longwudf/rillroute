@@ -1,4 +1,5 @@
 //! One bounded queue and one cancellation domain per client/destination pair.
+use crate::atomic::AtomicU64;
 use crate::{
     inbound::FlowRoute,
     netutil::{resolve_host_ips, TargetAddr},
@@ -11,10 +12,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 use tokio::{

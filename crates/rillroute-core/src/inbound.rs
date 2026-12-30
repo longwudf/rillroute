@@ -1,3 +1,4 @@
+use crate::atomic::AtomicU64;
 use crate::config::{Listener, MixedConfig};
 
 use crate::groups::ProxyManager;
@@ -8,7 +9,7 @@ use crate::state::State;
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

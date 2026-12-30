@@ -635,14 +635,12 @@ mod tcp_regression {
 #[cfg(feature = "udp")]
 mod datagram {
     use super::*;
+    use crate::atomic::AtomicU64;
     use crate::udp::{self, invalid, UdpSession};
     use aes::cipher::{BlockDecrypt, BlockEncrypt};
     use chacha20poly1305::XChaCha20Poly1305;
     use std::{
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            Mutex,
-        },
+        sync::{atomic::Ordering, Mutex},
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
     struct Window {

@@ -1,3 +1,4 @@
+use crate::atomic::AtomicU64;
 use crate::config::{DnsConfig, RunMode};
 use crate::netutil::{dial_tcp_resolved, recv_dns_udp, skip_dns_name};
 use crate::rules::{is_private_domain, match_wildcard, RuleEngine};
@@ -5,7 +6,7 @@ use crate::transport::wrap_tls;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

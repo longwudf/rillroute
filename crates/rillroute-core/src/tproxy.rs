@@ -1,3 +1,4 @@
+use crate::atomic::AtomicU64;
 use crate::{netutil::TargetAddr, state::State, udp::ReturnPath};
 use socket2::{Domain, Socket, Type};
 use std::{
@@ -5,10 +6,7 @@ use std::{
     mem::{size_of, zeroed},
     net::SocketAddr,
     os::fd::AsRawFd,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
 };
 use tokio::{
     io::Interest,
