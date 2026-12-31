@@ -52,6 +52,7 @@ impl AppConfig {
             if !matches!(
                 k,
                 "mixed-port"
+                    | "routing-mark"
                     | "tun"
                     | "udp"
                     | "udp-max-sessions"
@@ -150,6 +151,15 @@ impl AppConfig {
             }
         }
         let mut cfg = Self {
+            routing_mark: v
+                .get("routing-mark")
+                .map(|m| {
+                    m.as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v != 0)
+                        .ok_or("routing-mark 必须为非零 u32")
+                })
+                .transpose()?,
             standard: true,
             enabled: true,
             mode: match text(&v, "mode", "rule")?.to_ascii_lowercase().as_str() {
@@ -535,4 +545,14 @@ fn transport_and_policy() {
     );
     assert!(AppConfig::from_yaml(&raw.replace("X-First", "Connection")).is_err());
     assert!(AppConfig::from_yaml(&raw.replace("2048", "8193")).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn yaml_mark() {
+    let raw = "mixed-port: 7890\nrouting-mark: 354\nrules: ['MATCH,DIRECT']";
+    assert_eq!(AppConfig::from_yaml(raw).unwrap().routing_mark, Some(354));
+    for bad in ["0", "4294967296", "-1", "null"] {
+        assert!(AppConfig::from_yaml(&raw.replace("354", bad)).is_err());
+    }
 }

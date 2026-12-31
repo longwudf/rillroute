@@ -134,3 +134,9 @@ ws-opts:
 默认关闭，最大 8192 字节。首包前缀按无填充 Base64URL 写入升级头，剩余字节通过带掩码的二进制帧发送。请启用 TLS，并避免在服务端记录含认证信息的请求头。此功能与 TLS 0-RTT 分开。
 
 设置 `network: httpupgrade`，可用 `http-upgrade-opts: {path: /tunnel, host: edge.example}`。客户端确认 HTTP/1.1 101、Connection 和 Upgrade 响应头后转为裸流。此模式不接受非零 ed，普通 WS 还会校验 Sec-WebSocket-Accept。
+
+## Linux 透明代理防环路
+
+顶层 `routing-mark: 354` 或命令行 `--routing-mark 354` 指定 1 至 4294967295，默认关闭。命令行优先，修改生效值须重启。Linux 需要设置 SO_MARK 的权限。请在本机 OUTPUT 劫持规则之前放行同一标记，避免出站 TCP、UDP、DNS、QUIC 和透明回包再次进入代理。此配置不会安装防火墙规则。
+
+REALITY 节点会忽略订阅中的 `skip-cert-verify`，继续执行公钥与 short-id 认证，不允许叠加手动证书指纹。普通 TLS 的验证策略不变。

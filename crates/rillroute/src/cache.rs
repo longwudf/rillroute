@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub struct Cache(pub PathBuf);
+pub struct Cache(pub PathBuf, pub Option<u32>);
 
 impl Cache {
     fn path(&self, p: &Provider) -> PathBuf {
@@ -26,6 +26,7 @@ impl Cache {
     }
     pub fn load(&self, path: &Path) -> Result<Config, String> {
         let mut cfg = super::load(path)?;
+        cfg.routing_mark = self.1.or(cfg.routing_mark);
         if self.directory() {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -115,7 +116,7 @@ fn offline_cache() {
             .as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
-    let cache = Cache(dir.join("providers"));
+    let cache = Cache(dir.join("providers"), None);
     let path = dir.join("config.yaml");
     fs::write(&path,"port: 7890\nrule-providers:\n  '../escape': {type: http, url: 'https://example.org/list', interval: 3600}\nrules: ['MATCH,DIRECT']").unwrap();
     let mut p = cache.load(&path).unwrap().rules.providers.remove(0);

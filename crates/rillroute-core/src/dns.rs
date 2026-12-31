@@ -482,14 +482,12 @@ pub async fn run_dns_servers(
                     let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
                         continue;
                     };
-                    workers.spawn(
-                        crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
-                            let _p = permit;
-                            if let Some(resp) = st.handle_query(&pkt).await {
-                                let _ = sock.send_to(&resp, peer).await;
-                            }
-                        }),
-                    );
+                    workers.spawn(crate::tls::ROOTS.scope(crate::tls::context(), async move {
+                        let _p = permit;
+                        if let Some(resp) = st.handle_query(&pkt).await {
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                    }));
                 }
                 Err(e) => return Err(e),
             }
@@ -518,30 +516,28 @@ async fn serve_tcp(
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             continue;
         };
-        workers.spawn(
-            crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
-                let _p = permit;
-                let mut len_b = [0u8; 2];
-                if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                {
-                    let len = u16::from_be_bytes(len_b) as usize;
-                    if (12..=8192).contains(&len) {
-                        let mut pkt = vec![0u8; len];
-                        if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut pkt))
-                            .await
-                            .is_ok_and(|v| v.is_ok())
-                        {
-                            if let Some(resp) = st.handle_query(&pkt).await {
-                                let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
-                                let _ = stream.write_all(&resp).await;
-                            }
+        workers.spawn(crate::tls::ROOTS.scope(crate::tls::context(), async move {
+            let _p = permit;
+            let mut len_b = [0u8; 2];
+            if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let len = u16::from_be_bytes(len_b) as usize;
+                if (12..=8192).contains(&len) {
+                    let mut pkt = vec![0u8; len];
+                    if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut pkt))
+                        .await
+                        .is_ok_and(|v| v.is_ok())
+                    {
+                        if let Some(resp) = st.handle_query(&pkt).await {
+                            let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                            let _ = stream.write_all(&resp).await;
                         }
                     }
                 }
-            }),
-        );
+            }
+        }));
     }
 }
 
@@ -1112,7 +1108,7 @@ async fn dot_loopback() {
         let res = tokio::time::timeout(
             Duration::from_millis(if mode == 3 { 100 } else { 2000 }),
             tls::ROOTS.scope(
-                roots.clone(),
+                (roots.clone(), None),
                 dot_exchange(tcp, if mode == 2 { "bad.example" } else { SNI }, &q),
             ),
         )

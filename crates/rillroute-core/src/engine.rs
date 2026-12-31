@@ -32,7 +32,7 @@ pub struct EngineBuilder {
     reporter: Arc<dyn HostReporter>,
     geo: Option<Arc<dyn GeoIpMatcher>>,
     cache: Option<Arc<dyn ProviderCache>>,
-    roots: Arc<rustls::RootCertStore>,
+    roots: tls::Context,
 }
 pub struct Engine(EngineBuilder, Snapshot);
 #[derive(Clone)]
@@ -43,7 +43,7 @@ struct Inner {
     state: Arc<State>,
     tasks: Mutex<HashMap<Key, Service>>,
     upstream: SocketAddr,
-    roots: Arc<rustls::RootCertStore>,
+    roots: tls::Context,
     slots: u32,
     timer: Job,
     refresh: Mutex<Job>,
@@ -73,14 +73,14 @@ impl Engine {
         EngineBuilder {
             #[cfg(feature = "tun")]
             tun_device: None,
-            cfg,
             upstream: "1.1.1.1:53".parse().unwrap(),
             slots: 160,
             devices: Arc::new(NoHost),
             reporter: Arc::new(NoHost),
             geo: None,
             cache: None,
-            roots: tls::root_store(),
+            roots: (tls::root_store(), cfg.routing_mark),
+            cfg,
         }
     }
     pub async fn start(self) -> Result<EngineHandle> {
@@ -161,7 +161,7 @@ impl Engine {
                             let st = st.clone();
                             let pm = pm.clone();
                             let url = s.config.test_url.clone();
-                            checks.spawn(tls::ROOTS.scope(tls::root_store(), async move {
+                            checks.spawn(tls::ROOTS.scope(tls::context(), async move {
                                 if pm.health_check_group(&name, &url).await.is_ok() {
                                     let s = st.current.read().unwrap();
                                     if Arc::ptr_eq(&pm, &s.proxies) {
@@ -213,6 +213,12 @@ impl Engine {
     }
 }
 impl EngineBuilder {
+    /// Override the Linux socket mark for this engine.
+    pub fn routing_mark(mut self, mark: Option<u32>) -> Self {
+        self.cfg.routing_mark = mark;
+        self.roots.1 = mark;
+        self
+    }
     #[cfg(feature = "tun")]
     pub fn tun_device(mut self, device: impl crate::tun::PacketDevice + 'static) -> Self {
         self.tun_device = Some(Box::new(device));
@@ -243,7 +249,7 @@ impl EngineBuilder {
         self
     }
     pub fn ca_pem(mut self, pem: &[u8]) -> Result<Self> {
-        self.roots = tls::roots(pem)?;
+        self.roots.0 = tls::roots(pem)?;
         Ok(self)
     }
     pub fn build(mut self) -> Result<Engine> {
@@ -287,6 +293,9 @@ fn prepare(
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        if self.routing_mark == Some(0) {
+            return Err("routing-mark 必须非零".into());
+        }
         #[cfg(feature = "tun")]
         if let Some(t) = &self.tun {
             t.validate()?;
@@ -360,7 +369,7 @@ async fn bind(key: Key) -> Result<Bound> {
         udp,
     })
 }
-fn serve(key: Key, s: Bound, state: Arc<State>, roots: Arc<rustls::RootCertStore>) -> Service {
+fn serve(key: Key, s: Bound, state: Arc<State>, roots: tls::Context) -> Service {
     let (tx, rx) = health::channel();
     let probes = vec![tx];
     #[cfg(feature = "dns")]
@@ -569,6 +578,9 @@ impl EngineHandle {
         Ok(closed)
     }
     async fn publish(&self, cfg: Config, expected: Option<&Arc<ProxyManager>>) -> Result<usize> {
+        if cfg.routing_mark != self.0.roots.1 {
+            return Err("修改 routing-mark 需要重启引擎".into());
+        }
         let mut tasks = self.0.tasks.lock().await;
         let st = &self.0.state;
         if *st.stop.borrow() {
@@ -1155,6 +1167,62 @@ mod tests {
             rx.await.unwrap()
         }
         assert_eq!(h.reload(cfg).await.unwrap(), 0);
+        h.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    #[tokio::test]
+    async fn separate_marks() {
+        assert!(Engine::builder(Config::default())
+            .routing_mark(Some(0))
+            .build()
+            .is_err());
+        async fn check(value: Option<u32>) {
+            let h = Engine::builder(Config::default())
+                .routing_mark(value)
+                .build()
+                .unwrap()
+                .start()
+                .await
+                .unwrap();
+            h.with_roots(async {
+                tokio::task::yield_now().await;
+                assert_eq!(tls::spawn(async { tls::context().1 }).await.unwrap(), value);
+            })
+            .await;
+            if value.is_some() {
+                assert!(h.reload(Config::default()).await.is_err());
+            }
+            h.shutdown().await;
+        }
+        tokio::join!(check(Some(354)), check(Some(355)), check(None));
+        assert_eq!(tls::context().1, None);
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "isolated network namespace with CAP_NET_ADMIN"]
+    async fn kernel_mark() {
+        let h = Engine::builder(Config::default())
+            .routing_mark(Some(354))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        h.with_roots(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let t = crate::netutil::connect_socket(l.local_addr().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(socket2::SockRef::from(&t).mark().unwrap(), 354);
+            let u = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            crate::netutil::mark(&u).unwrap();
+            assert_eq!(socket2::SockRef::from(&u).mark().unwrap(), 354);
+        })
+        .await;
         h.shutdown().await;
     }
 }

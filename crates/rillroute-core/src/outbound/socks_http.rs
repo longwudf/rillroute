@@ -34,7 +34,7 @@ impl DirectOutbound {
                     }
                     let s = tokio::time::timeout(
                         std::time::Duration::from_secs(8),
-                        tokio::net::TcpStream::connect(*sa),
+                        crate::netutil::connect_socket(*sa),
                     )
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct timeout"))??;

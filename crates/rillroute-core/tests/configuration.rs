@@ -86,6 +86,11 @@ fn vless_feature_gates_and_parameters() {
                 .contains(&format!("FeatureDisabled: {feature}")))
         }
     }
+    if cfg!(feature = "reality") {
+        let cfg = proxy(&format!("{ro}, skip-cert-verify: true")).unwrap();
+        assert!(!cfg.all_nodes()[0].skip_cert_verify_requested);
+        Engine::builder(cfg).build().unwrap();
+    }
     for bad in [
         "flow: xtls-other",
         "reality-opts: {}",
@@ -93,7 +98,7 @@ fn vless_feature_gates_and_parameters() {
         &ro.replace("ab12", "123"),
         &ro.replace("ab12", "gg"),
         &ro.replace("ab12", "123456781234567812"),
-        &format!("{ro}, skip-cert-verify: true"),
+        &format!("{ro}, fingerprint: {}", "ab".repeat(32)),
         &format!("{flow}, network: ws"),
         &format!("{ro}, client-fingerprint: unknown"),
     ] {

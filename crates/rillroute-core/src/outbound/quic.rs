@@ -255,6 +255,7 @@ async fn connect_quic_endpoint(
     client_cfg.transport_config(Arc::new(tp));
 
     let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+    crate::netutil::mark(&std_sock)?;
     let sock = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, std_sock)?;
     let sock: Arc<dyn quinn::AsyncUdpSocket> = if node.kind == "hysteria2" {
         if let Some(psk) = crate::sub::hy2_obfs(node).map_err(io::Error::other)? {

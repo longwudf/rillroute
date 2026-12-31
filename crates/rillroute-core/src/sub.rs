@@ -907,6 +907,9 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         n.plugin_path = val_str(po, "path");
         n.plugin_tls = val_bool(po, "tls");
     }
+    if n.reality_public_key.is_some() {
+        n.skip_cert_verify_requested = false;
+    }
     Some(n)
 }
 
@@ -1273,7 +1276,8 @@ fn parse_one_link(link: &str) -> Option<Node> {
             n.uuid = Some(user);
             n.flow = q.get("flow").cloned();
             n.client_fingerprint = q.get("fp").cloned();
-            if q.get("security").is_some_and(|s| s == "reality") {
+            if q.contains_key("pbk") || q.get("security").is_some_and(|s| s == "reality") {
+                n.tls = true;
                 n.reality_public_key = Some(q.get("pbk")?.clone());
                 n.reality_short_id = q.get("sid").cloned();
             }
@@ -1290,6 +1294,9 @@ fn parse_one_link(link: &str) -> Option<Node> {
             n.password = pass;
         }
         _ => {}
+    }
+    if n.reality_public_key.is_some() {
+        n.skip_cert_verify_requested = false;
     }
     Some(n)
 }

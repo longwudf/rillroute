@@ -40,6 +40,7 @@ pub(crate) async fn socket(remote: SocketAddr) -> io::Result<UdpSocket> {
         "[::]:0"
     })
     .await?;
+    crate::netutil::mark(&s)?;
     s.connect(remote).await?;
     Ok(s)
 }

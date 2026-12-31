@@ -12,7 +12,7 @@ wireguard = ["udp","dep:smoltcp"]
 tun = ["udp","dep:smoltcp","dep:libc"]
 reality = ["dep:ml-kem","dep:hybrid-array"]
 vision = ["dep:ml-kem","dep:hybrid-array"]
-tproxy = ["udp","dep:libc","dep:socket2"]
+tproxy = ["udp","dep:libc"]
 default = []
 udp = []
 yaml = []
@@ -72,7 +72,7 @@ uuid = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = {version="0.2", optional=true}
-socket2 = {version="0.6", optional=true, features=["all"]}
+socket2 = {version="0.6", features=["all"]}
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

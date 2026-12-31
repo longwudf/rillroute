@@ -547,6 +547,8 @@ impl Default for TrafficControlConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub routing_mark: Option<u32>,
     #[cfg(feature = "tun")]
     #[serde(skip)]
     pub tun: Option<crate::tun::Options>,
@@ -626,6 +628,7 @@ impl Default for AppConfig {
             budget: Default::default(),
             #[cfg(feature = "tun")]
             tun: None,
+            routing_mark: None,
             udp: false,
             udp_timeout: 60,
             udp_max_sessions: None,
@@ -723,6 +726,9 @@ impl AppConfig {
 
     pub fn skip_verify_active(&self, src: &SubscriptionSource, node: &Node) -> bool {
         if self.effective_pin(src, node).is_some() {
+            return false;
+        }
+        if node.reality_public_key.is_some() {
             return false;
         }
         if node.skip_cert_verify_requested && (src.allow_skip_verify || self.allow_insecure_nodes) {

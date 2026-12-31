@@ -1,5 +1,10 @@
 # RillRoute 版本记录
 
+## v0.7.2
+
+- Linux 支持按引擎设置出站与透明回包路由标记，CLI、YAML 和嵌入接口共用配置。
+- 修复 REALITY 订阅携带跳过证书验证选项时无法导入的问题，保留严格的身份认证与指纹冲突检查。
+
 ## v0.7.1
 
 - 修复 Linux `REDIRECT` 透明代理在实机内核下获取原始目标地址失败的问题：`SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` 在内核中不会把传入的 `sockaddr_storage` 长度回写缩小为 `sockaddr_in` / `sockaddr_in6`，导致原 `len == 16 / 28` 严格相等判断误判为 `InvalidData` 并立即断开转发连接；现改为传入精确结构体长度并接受合法范围长度，补充 IPv4/IPv6 长度回归测试。

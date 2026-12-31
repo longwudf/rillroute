@@ -62,7 +62,7 @@ pub(crate) fn validate(n: &Node) -> Result<(), String> {
     }
     #[cfg(feature = "reality")]
     if let Some(key) = &n.reality_public_key {
-        if n.fingerprint.is_some() || n.skip_cert_verify_requested {
+        if n.fingerprint.is_some() {
             return Err("REALITY 不允许覆盖证书认证".into());
         }
         crate::reality::decode_reality_pubkey(key)?;
@@ -288,4 +288,19 @@ impl AsyncWrite for VlessStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+#[cfg(all(test, feature = "reality"))]
+#[test]
+fn reality_cannot_disable_authentication() {
+    let yaml="proxies:\n - {type: vless, name: demo, server: node.example, port: 443, uuid: 12345678-1234-1234-1234-123456789abc, skip-cert-verify: true, reality-opts: {public-key: 'CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'}}";
+    let mut n = crate::sub::parse_subscription_content(yaml.as_bytes())
+        .unwrap()
+        .nodes
+        .remove(0);
+    assert!(!n.skip_cert_verify_requested);
+    n.skip_cert_verify_requested = true;
+    validate(&n).unwrap();
+    n.fingerprint = Some("00".repeat(32));
+    assert!(validate(&n).is_err());
 }

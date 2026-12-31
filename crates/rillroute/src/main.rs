@@ -52,6 +52,7 @@ fn run() -> Result<(), String> {
     let mut file = None;
     let mut dir = PathBuf::from(".");
     let mut test = false;
+    let mut mark = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-v" | "--version") => {
@@ -59,8 +60,16 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("-h" | "--help") => {
-                println!("rillroute [-t] [-d DIR] [-f config.yaml] [-v]");
+                println!("rillroute [-t] [-d DIR] [-f config.yaml] [--routing-mark N] [-v]");
                 return Ok(());
+            }
+            Some("--routing-mark") => {
+                mark = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                        .filter(|m| *m != 0)
+                        .ok_or("--routing-mark 需要非零 u32")?,
+                )
             }
             Some("-f") => file = Some(PathBuf::from(args.next().ok_or("-f 需要路径")?)),
             Some("-d") => dir = PathBuf::from(args.next().ok_or("-d 需要目录")?),
@@ -69,7 +78,7 @@ fn run() -> Result<(), String> {
         }
     }
     let path = file.unwrap_or_else(|| dir.join("config.yaml"));
-    let cache = std::sync::Arc::new(cache::Cache(dir.join("providers")));
+    let cache = std::sync::Arc::new(cache::Cache(dir.join("providers"), mark));
     let cfg = cache.load(&path)?;
     let mut builder = Engine::builder(cfg)
         .resources(&Resources)

@@ -388,6 +388,7 @@ pub async fn dns_query_simple(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
     let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+    mark(&sock)?;
     sock.send_to(&pkt, server).await?;
     let mut resp = [0u8; 1500];
     let n = recv_dns_udp(&sock, server, txid, &mut resp).await?;
@@ -516,7 +517,7 @@ pub(crate) async fn connect_ips(
             continue;
         }
         let sa = SocketAddr::new(ip, port);
-        match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(sa)).await {
+        match tokio::time::timeout(Duration::from_secs(6), connect_socket(sa)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, sa));
@@ -697,4 +698,26 @@ pub fn extract_http_host(data: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn mark(socket: &impl std::os::fd::AsFd) -> io::Result<()> {
+    if let Ok(Some(value)) = crate::tls::ROOTS.try_with(|ctx| ctx.1) {
+        socket2::SockRef::from(socket).set_mark(value)?;
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn mark<T>(_: &T) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) async fn connect_socket(addr: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    mark(&socket)?;
+    socket.connect(addr).await
 }

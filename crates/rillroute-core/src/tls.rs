@@ -7,7 +7,13 @@ use sha2::{Digest, Sha256};
 use std::io::BufReader;
 use std::sync::{Arc, OnceLock};
 use x509_parser::prelude::*;
-tokio::task_local! {pub(crate) static ROOTS: Arc<RootCertStore>;}
+pub(crate) type Context = (Arc<RootCertStore>, Option<u32>);
+tokio::task_local! {pub(crate) static ROOTS: Context;}
+pub(crate) fn context() -> Context {
+    ROOTS
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| (root_store(), None))
+}
 pub fn roots(pem: &[u8]) -> Result<Arc<RootCertStore>, String> {
     let mut store = RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -28,7 +34,7 @@ pub fn roots(pem: &[u8]) -> Result<Arc<RootCertStore>, String> {
 pub fn root_store() -> Arc<RootCertStore> {
     static DEFAULT: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     ROOTS
-        .try_with(Arc::clone)
+        .try_with(|c| c.0.clone())
         .unwrap_or_else(|_| DEFAULT.get_or_init(|| roots(&[]).unwrap()).clone())
 }
 pub(crate) fn spawn<F: std::future::Future + Send + 'static>(
@@ -37,7 +43,7 @@ pub(crate) fn spawn<F: std::future::Future + Send + 'static>(
 where
     F::Output: Send + 'static,
 {
-    tokio::spawn(ROOTS.scope(root_store(), task))
+    tokio::spawn(ROOTS.scope(context(), task))
 }
 pub fn normalize_fingerprint(raw: &str) -> Result<String, String> {
     let clean: String = raw

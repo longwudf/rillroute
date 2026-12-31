@@ -188,7 +188,7 @@ pub(crate) async fn run(
                         continue;
                     };
                     let (st, tx, q) = (state.clone(), tx.clone(), data.to_vec());
-                    jobs.spawn(async move {
+                    jobs.spawn(crate::tls::ROOTS.scope(crate::tls::context(), async move {
                         let _slot = slot;
                         if let Ok(Some(answer)) =
                             tokio::time::timeout(Duration::from_secs(10), st.dns.handle_query(&q))
@@ -198,7 +198,7 @@ pub(crate) async fn run(
                                 let _ = tx.try_send(p);
                             }
                         }
-                    });
+                    }));
                     continue;
                 }
                 assoc.dispatch(
@@ -218,24 +218,22 @@ pub(crate) async fn run(
                         let st = state.clone();
                         #[cfg(feature = "dns")]
                         let dns = dst.port() == 53 && opt.hijack(true);
-                        jobs.spawn(
-                            crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
-                                let _slot = slot;
-                                if s.ready().await.is_err() {
-                                    return;
-                                }
-                                #[cfg(feature = "dns")]
-                                if dns {
-                                    let _ = dns_tcp(s, st).await;
-                                    return;
-                                }
-                                let expired = s.expired.clone();
-                                tokio::select! {
-                                    _=expired.notified()=>{},
-                                    _=crate::inbound::redirect_to(s,src,dst,true,st)=>{}
-                                }
-                            }),
-                        );
+                        jobs.spawn(crate::tls::ROOTS.scope(crate::tls::context(), async move {
+                            let _slot = slot;
+                            if s.ready().await.is_err() {
+                                return;
+                            }
+                            #[cfg(feature = "dns")]
+                            if dns {
+                                let _ = dns_tcp(s, st).await;
+                                return;
+                            }
+                            let expired = s.expired.clone();
+                            tokio::select! {
+                                _=expired.notified()=>{},
+                                _=crate::inbound::redirect_to(s,src,dst,true,st)=>{}
+                            }
+                        }));
                     }
                 }
                 input = Some(buf[..n].to_vec())

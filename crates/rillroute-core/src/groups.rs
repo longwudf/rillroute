@@ -624,21 +624,19 @@ impl ProxyManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| "测速已停止")?;
-            tasks.spawn(
-                crate::tls::ROOTS.scope(crate::tls::root_store(), async move {
-                    let _slot = slot;
-                    let ms = match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        probe_with_dns(ob.as_ref(), &url, Some(dns)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(probe)) => probe.millis as i64,
-                        _ => -1,
-                    };
-                    (name, ms)
-                }),
-            );
+            tasks.spawn(crate::tls::ROOTS.scope(crate::tls::context(), async move {
+                let _slot = slot;
+                let ms = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    probe_with_dns(ob.as_ref(), &url, Some(dns)),
+                )
+                .await
+                {
+                    Ok(Ok(probe)) => probe.millis as i64,
+                    _ => -1,
+                };
+                (name, ms)
+            }));
             if tasks.len() >= 4 {
                 let (name, ms) = tasks
                     .join_next()

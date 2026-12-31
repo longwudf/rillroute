@@ -109,6 +109,7 @@ impl Resolver<'_> {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
         let sock = UdpSocket::bind(bind).await?;
+        crate::netutil::mark(&sock)?;
         sock.send_to(req, server).await?;
         let mut buf = vec![0u8; 4096];
         let id = req.get(..2).ok_or_else(|| {
@@ -179,9 +180,12 @@ pub(crate) async fn read_doh_response(
 }
 
 pub(crate) async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
-    let mut s = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(server))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp connect timeout"))??;
+    let mut s = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::netutil::connect_socket(server),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp connect timeout"))??;
     s.write_all(&(req.len() as u16).to_be_bytes()).await?;
     s.write_all(req).await?;
     let mut len_b = [0u8; 2];

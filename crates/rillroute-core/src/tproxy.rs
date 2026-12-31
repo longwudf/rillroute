@@ -44,6 +44,9 @@ fn bind_socket(addr: SocketAddr, kind: Type, original: bool) -> io::Result<Socke
     if original {
         enable(&s, level, dst)?
     }
+    if kind == Type::DGRAM && !original {
+        crate::netutil::mark(&s)?;
+    }
     s.bind(&addr.into())?;
     Ok(s)
 }

@@ -47,3 +47,7 @@ Web UI、认证策略、进程信号和控制器属于宿主。Core 不会自行
 - 实现 `host::GeoIpMatcher` 并将共享实例交给 `EngineBuilder::geo_ip_matcher`。在启动前读入地址索引，匹配时只查内存。对 CN 返回 `Some(index.contains(ip))`，包括明确的 `Some(false)`。返回 `None` 才会查询内置数据。该钩子随引擎保留，规则集更新和配置重载会重新绑定。
 
 订阅可通过 `sub::parse_subscription_content` 同步解析。含 HTTPS 节点提供器时，在引擎 CA 作用域内调用 `sub::parse_with_providers(&raw, upstream, None)`。自动订阅更新使用同一路径。只接受一层展开、最多 32 个提供器、合计 2 MiB、512 个节点，子请求使用独立默认下载选项，不转发父订阅凭据。提供器返回 YAML 的 proxies 列表，展开后的节点沿用父来源策略。远端订阅不能指定读取本机文件。
+
+## Linux 路由标记
+
+`Config.routing_mark` 默认是 `None`。可调用 `Engine::builder(config).routing_mark(Some(354))` 设置非零标记。每个实例独立保存标记和 CA，宿主自身的订阅下载及探测请使用 `handle.with_roots(future).await`。创建独立任务时在该任务内调用此方法。重载应保留生效值，修改标记须重启。Linux 无设置权限时拨号失败，不会回退为未标记连接。其他系统忽略套接字标记。
